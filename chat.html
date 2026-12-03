@@ -1,0 +1,38 @@
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>صيدليتي - دردشة الصيدليات</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#f1f5f9;color:#0f172a}
+.w{max-width:480px;margin:auto;padding:12px}.card{background:#fff;border-radius:12px;padding:12px;margin:8px 0;box-shadow:0 1px 3px #0001}
+input{width:100%;box-sizing:border-box;padding:11px;margin:5px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:16px}
+button{padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;margin:3px 0}button.r{background:#b91c1c}button.g{background:#64748b}.f{width:100%}
+#msgs{height:55vh;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:#e2e8f0;border-radius:10px}
+.bub{max-width:80%;padding:8px 10px;border-radius:12px;background:#fff;align-self:flex-start}.bub.me{background:#99f6e4;align-self:flex-end}
+.bub small{display:block;color:#64748b;font-size:11px;margin-top:3px}.row{display:flex;gap:6px}.sm{font-size:13px;color:#64748b}
+.ft{text-align:center;color:#64748b;font-size:12px;margin:18px 0}
+</style></head><body><div class="w"><h3>💬 صيدليتي - دردشة الصيدليات</h3><div id="app"></div>
+<div class="ft">حقوق محفوظة لـ محمد يحي 01016103131</div></div>
+<script>
+const sb=supabase.createClient("https://zlfgkcnnpulwndsmxatz.supabase.co","sb_publishable_mMiTQVW7IeDkIDac244RDw_3zheMNVu");
+const $=s=>document.querySelector(s),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let uid=null,timer=null;
+function msg(t){alert(t)}
+function loginView(){$('#app').innerHTML=`<div class="card"><b>دخول</b><input id="u" placeholder="اسم المستخدم" autocapitalize="none"><input id="p" type="password" placeholder="الباسورد"><button class="f" onclick="login()">دخول</button></div>
+<div class="card"><b>انضمام بكود دعوة</b><div class="sm">الكود بيدهولك صاحب الصيدلية</div><input id="c" placeholder="كود الدعوة" autocapitalize="none"><input id="n" placeholder="اسم صيدليتك"><input id="u2" placeholder="اسم مستخدم (إنجليزي، ٣ حروف على الأقل)" autocapitalize="none"><input id="p2" type="password" placeholder="باسورد (٦ على الأقل)"><button class="g f" onclick="join()">انضمام</button></div>`}
+async function join(){const {error}=await sb.rpc('chat_join',{p_code:$('#c').value,p_name:$('#n').value,p_username:$('#u2').value,p_password:$('#p2').value});if(error)return msg('فشل الانضمام: '+error.message);$('#u').value=$('#u2').value;$('#p').value=$('#p2').value;login()}
+async function login(){const u=$('#u').value.trim().toLowerCase();const {data,error}=await sb.auth.signInWithPassword({email:u+'@partner.local',password:$('#p').value});if(error)return msg('بيانات الدخول غلط');uid=data.user.id;threadView()}
+function threadView(){$('#app').innerHTML=`<div id="msgs"></div><div class="card"><div class="row"><input id="cm" placeholder="اكتب رسالة"><button onclick="send()">إرسال</button></div>
+<b>طلب دوا</b><div class="row"><input id="cmed" placeholder="اسم الدوا"><input id="cq" type="number" placeholder="الكمية" style="max-width:90px"></div><button class="f" onclick="req()">📦 اطلب</button></div><button class="g f" onclick="out()">خروج</button>`;draw();clearInterval(timer);timer=setInterval(draw,8000)}
+async function out(){clearInterval(timer);await sb.auth.signOut();loginView()}
+async function draw(){const {data,error}=await sb.from('chat_messages').select('*').eq('partner_id',uid).order('created_at').limit(200);const el=$('#msgs');if(error||!el){if(error&&/JWT|permission/i.test(error.message))out();return}
+ const atEnd=el.scrollHeight-el.scrollTop-el.clientHeight<80;
+ el.innerHTML=(data||[]).map(m=>{const me=m.side==='partner';let b;
+  if(m.kind==='request'){b='📦 طلب: <b>'+E(m.med_name)+'</b> × '+m.qty+(m.status==='open'?(me?'<br><span class="sm">مستني الرد</span>':'<br><button onclick="ans('+m.id+',true)">متاح ✅</button> <button class="r" onclick="ans('+m.id+',false)">مش متاح ❌</button>'):'<br><span class="sm">'+(m.status==='available'?'متاح ✅':'مش متاح ❌')+(m.body?' - '+E(m.body):'')+'</span>')}
+  else b=E(m.body);
+  return '<div class="bub '+(me?'me':'')+'">'+b+'<small>'+E(m.sender_name||'')+' · '+new Date(m.created_at).toLocaleTimeString('ar-EG',{hour:'2-digit',minute:'2-digit'})+'</small></div>'}).join('')||'<div class="sm">ابدأ المحادثة</div>';
+ if(atEnd||!window._i){el.scrollTop=el.scrollHeight;window._i=1}
+ sb.rpc('chat_mark_read',{p_partner:uid})}
+async function ans(id,ok){const n=prompt('ملاحظة (اختياري)')||null;const {error}=await sb.rpc('chat_answer',{p_msg:id,p_available:ok,p_note:n});if(error)return msg(error.message);draw()}
+async function send(){const v=$('#cm').value.trim();if(!v)return;const {error}=await sb.rpc('chat_send',{p_body:v});if(error)return msg(error.message);$('#cm').value='';draw()}
+async function req(){const m=$('#cmed').value.trim(),q=parseInt($('#cq').value);if(!m||!(q>0))return msg('اكتب الدوا والكمية');const {error}=await sb.rpc('chat_send',{p_kind:'request',p_med:m,p_qty:q});if(error)return msg(error.message);$('#cmed').value='';$('#cq').value='';draw()}
+sb.auth.getSession().then(({data})=>{if(data.session&&data.session.user.email.endsWith('@partner.local')){uid=data.session.user.id;threadView()}else loginView()});
+</script></body></html>
