@@ -1,0 +1,10 @@
+{
+ "pub": {
+  "kty": "EC",
+  "crv": "P-256",
+  "x": "SxS7F_OVJ_pEzqaHn2qsAjyQFd-OjtSVFwBEXe6YoHA",
+  "y": "QK9_tuZEZdFIReVoXYgVeJ8tSHAVBCqB_ReT6JiI8fk",
+  "ext": true
+ },
+ "revoked": []
+}
