@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#0f766e"><title>صيدليتي</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dexie@4/dist/dexie.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#f1f5f4;color:#0f172a}
+header{background:#0f766e;color:#fff;padding:12px 14px;display:flex;justify-content:space-between;align-items:center}
+nav{display:flex;overflow-x:auto;background:#fff;border-bottom:1px solid #d5e0de;position:sticky;top:0;z-index:5}
+nav button{flex:1;min-width:80px;padding:12px 6px;border:0;background:none;font-size:15px;color:#475569}
+nav button.on{color:#0f766e;border-bottom:3px solid #0f766e;font-weight:700}
+main{padding:12px;max-width:700px;margin:auto}
+.card{background:#fff;border-radius:12px;padding:12px;margin-bottom:10px;box-shadow:0 1px 3px #0001}
+input,select{width:100%;padding:11px;margin:4px 0;border:1px solid #cbd5d1;border-radius:8px;font-size:16px;background:#fff}
+button.b{background:#0f766e;color:#fff;border:0;padding:11px 14px;border-radius:8px;font-size:16px;margin:3px 0}
+button.b.r{background:#b91c1c}button.b.g{background:#64748b}button.b.w{width:100%}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1}.sp{justify-content:space-between}
+.m{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #eef2f1}
+.tag{font-size:12px;padding:2px 7px;border-radius:99px;background:#fee2e2;color:#991b1b}.tag.y{background:#fef3c7;color:#92400e}
+.big{font-size:22px;font-weight:700;color:#0f766e}
+#rd{width:100%;max-width:400px;margin:auto}
+#msg{position:fixed;bottom:12px;left:12px;right:12px;background:#0f172a;color:#fff;padding:12px;border-radius:10px;display:none;z-index:9}
+.sm{font-size:13px;color:#64748b}
+</style></head><body>
+<script>
+// ===== ضع بيانات Supabase بتاعتك هنا =====
+const SUPABASE_URL="https://zlfgkcnnpulwndsmxatz.supabase.co", SUPABASE_KEY="sb_publishable_mMiTQVW7IeDkIDac244RDw_3zheMNVu";
+// =========================================
+const sb=supabase.createClient(SUPABASE_URL,SUPABASE_KEY);
+const db=new Dexie('sidalaty');db.version(1).stores({meds:'id',queue:'++qid',kv:'k'});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+async function pending(){return db.queue.count()}
+async function syncQueue(){
+  if(!navigator.onLine||!me)return;
+  const q=await db.queue.toArray();let ok=0;
+  for(const x of q){const {error}=await sb.rpc('make_sale',{p_items:x.items});
+    if(error){if(String(error.message).includes('insufficient')||String(error.message).includes('bad item')){await db.queue.delete(x.qid);toast('بيعة أوفلاين اتلغت: المخزون مش كفاية')}else break}
+    else{await db.queue.delete(x.qid);ok++}}
+  if(ok){toast('اتزامنت '+ok+' بيعة أوفلاين');await loadMeds()}
+}
+addEventListener('online',()=>syncQueue().then(()=>me&&render()));
+let me=null,shift=null,cart=[],tab='sell',scanner=null,meds=[];
+const $=s=>document.querySelector(s);
+const E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=n=>(+n||0).toFixed(2)+' ج';
+function toast(t){const m=$('#msg');m.textContent=t;m.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>m.style.display='none',3500)}
+function err(e){toast('خطأ: '+(String(e.message||e).includes('insufficient')?'الكمية في المخزون مش كفاية':String(e.message||e).includes('no open shift')?'ابدأ شيفت الأول':e.message||e))}
+const app=document.createElement('div');document.body.appendChild(app);
+const ft=document.createElement('div');ft.innerHTML='<footer style="text-align:center;padding:18px 10px;font-size:13px;color:#64748b">حقوق محفوظة لـ محمد يحي 01016103131</footer>';document.body.appendChild(ft);
+const msg=document.createElement('div');msg.id='msg';document.body.appendChild(msg);
+
+async function init(){
+  const {data:{session}}=await sb.auth.getSession();
+  if(!session)return loginView();
+  if(!navigator.onLine){const c=await db.kv.get('me');if(c){me=c.v;shift=(await db.kv.get('shift'))?.v||null;await loadMeds();return render()}return loginView('لازم إنترنت أول مرة')}
+  const {data,error}=await sb.rpc('ensure_profile');
+  if(error||!data||!data.active){await sb.auth.signOut();return loginView('الحساب غير مفعل')}
+  me=data;await db.kv.put({k:'me',v:me});await loadShift();await loadMeds();await syncQueue();render();
+}
+function loginView(m){
+  app.innerHTML=`<header><b>💊 صيدليتي</b></header><main><div class="card"><h3>تسجيل الدخول</h3>
+  <input id="u" placeholder="اسم المستخدم (أو إيميل المالك)" autocapitalize="none"><input id="p" type="password" placeholder="كلمة السر">
+  <button class="b w" onclick="login()">دخول</button><div class="sm" style="color:#b91c1c">${E(m||'')}</div></div></main>`;
+}
+async function login(){
+  let u=$('#u').value.trim().toLowerCase();if(!u.includes('@'))u+='@pharmacy.local';
+  const {error}=await sb.auth.signInWithPassword({email:u,password:$('#p').value});
+  if(error)return loginView('بيانات الدخول غلط');init();
+}
+async function logout(){await sb.auth.signOut();await db.delete().catch(()=>{});location.reload();return;me=null;loginView()}
+async function loadShift(){const {data,error}=await sb.from('shifts').select('*').eq('user_id',me.id).is('ended_at',null).limit(1);if(error)return;shift=data&&data[0]||null;await db.kv.put({k:'shift',v:shift})}
+async function loadMeds(){const {data,error}=await sb.from('medicines').select('*').order('name');if(error||!data){meds=await db.meds.orderBy('id').toArray();return}meds=data;await db.meds.clear();await db.meds.bulkPut(data)}
+function render(){
+  stopScan();
+  const tabs=[['sell','🛒 بيع'],['meds','💊 الأدوية'],['shift','⏱ الشيفت']];
+  if(me.role==='owner')tabs.push(['rep','📊 التقرير'],['staff','👥 الموظفين']);
+  app.innerHTML=`<header><b>💊 صيدليتي · ${E(me.name)}</b><span id="net" class="sm" style="color:#fff"></span><button class="b g" onclick="logout()">خروج</button></header>
+  <nav>${tabs.map(t=>`<button class="${tab===t[0]?'on':''}" onclick="go('${t[0]}')">${t[1]}</button>`).join('')}</nav><main id="v"></main>`;
+  pending().then(n=>{const e=$('#net');if(e)e.textContent=(navigator.onLine?'':'📴 أوفلاين ')+(n?'· معلق '+n:'')});
+  ({sell:sellView,meds:medsView,shift:shiftView,rep:repView,staff:staffView})[tab]();
+}
+function go(t){tab=t;render()}
+// ---- scanner ----
+function startScan(cb){
+  $('#rd').innerHTML='';scanner=new Html5Qrcode('rd');
+  scanner.start({facingMode:'environment'},{fps:10,qrbox:{width:260,height:140}},t=>{stopScan();cb(t)},()=>{}).catch(e=>toast('الكاميرا مش شغالة: اسمح بالإذن'));
+}
+function stopScan(){if(scanner){try{scanner.stop().then(()=>scanner.clear())}catch(e){}scanner=null}}
+// ---- sell ----
+function sellView(){
+  if(!shift){$('#v').innerHTML=`<div class="card">لازم تبدأ شيفت قبل البيع.<button class="b w" onclick="go('shift')">روح للشيفت</button></div>`;return}
+  $('#v').innerHTML=`<div class="card"><div id="rd"></div><button class="b w" onclick="startScan(addByCode)">📷 سكان باركود</button>
+  <input id="q" placeholder="أو دور بالاسم" oninput="search()"><div id="res"></div></div>
+  <div class="card"><b>الفاتورة</b><div id="cart"></div></div>`;
+  drawCart();
+}
+function addByCode(code){
+  const m=meds.find(x=>x.barcode===code);
+  if(m)addCart(m.id);else{toast('الدوا مش مسجل: '+code);tab='meds';render();setTimeout(()=>{$('#bc').value=code;$('#nm').focus()},50)}
+}
+function search(){
+  const q=$('#q').value.trim();if(!q){$('#res').innerHTML='';return}
+  $('#res').innerHTML=meds.filter(m=>m.name.toLowerCase().includes(q.toLowerCase())||(m.barcode||'').includes(q)).slice(0,8)
+   .map(m=>`<div class="m" onclick="addCart(${m.id})"><span>${E(m.name)} <span class="sm">(${m.qty})</span></span><b>${money(m.price)}</b></div>`).join('')||'<div class="sm">مفيش نتيجة</div>';
+}
+function addCart(id){
+  const m=meds.find(x=>x.id===id);const c=cart.find(x=>x.id===id);
+  if((c?c.qty:0)+1>m.qty){toast('المخزون مش كفاية: '+m.name);return}
+  if(c)c.qty++;else cart.push({id,qty:1});
+  if($('#q')){$('#q').value='';$('#res').innerHTML=''}drawCart();
+}
+function chg(id,d){const c=cart.find(x=>x.id===id),m=meds.find(x=>x.id===id);c.qty+=d;if(c.qty>m.qty){c.qty=m.qty;toast('المخزون مش كفاية')}if(c.qty<=0)cart=cart.filter(x=>x.id!==id);drawCart()}
+function drawCart(){
+  const el=$('#cart');if(!el)return;let t=0;
+  el.innerHTML=cart.map(c=>{const m=meds.find(x=>x.id===c.id);t+=m.price*c.qty;
+   return `<div class="m"><span>${E(m.name)}<br><span class="sm">${money(m.price)}</span></span><span class="row" style="flex:none"><button class="b g" onclick="chg(${c.id},-1)">−</button><b>${c.qty}</b><button class="b" onclick="chg(${c.id},1)">+</button></span></div>`}).join('')||'<div class="sm">الفاتورة فاضية</div>';
+  el.innerHTML+=`<div class="m"><b>الإجمالي</b><span class="big">${money(t)}</span></div>`+(cart.length?`<button class="b w" onclick="checkout()">✅ تم البيع</button>`:'');
+}
+async function checkout(){
+  const lines=cart.map(c=>{const m=meds.find(x=>x.id===c.id);return {name:m.name,qty:c.qty,price:m.price}});
+  const items=cart.map(c=>({id:c.id,qty:c.qty}));
+  if(navigator.onLine){const {error}=await sb.rpc('make_sale',{p_items:items});
+    if(error&&!/fetch|network/i.test(error.message))return err(error);
+    if(error)await db.queue.add({items,ts:Date.now()});}
+  else await db.queue.add({items,ts:Date.now()});
+  // خصم محلي من الكاش
+  for(const c of cart){const m=meds.find(x=>x.id===c.id);m.qty-=c.qty;await db.meds.put(m)}
+  cart=[];toast(navigator.onLine?'تم تسجيل البيع':'اتسجلت أوفلاين وهتتزامن');
+  if(confirm('تطبع/تحفظ إيصال PDF؟'))receiptPDF(lines);render();
+}
+// ---- meds ----
+function medsView(){
+  $('#v').innerHTML=`<div class="card"><b>إضافة / تحديث دوا</b><div id="rd"></div>
+  <button class="b w" onclick="startScan(c=>{$('#bc').value=c;fillFromCode(c)})">📷 سكان باركود</button>
+  <input id="bc" placeholder="الباركود" onchange="fillFromCode(this.value)"><input id="nm" placeholder="اسم الدوا"><input id="pr" type="number" step="0.01" placeholder="السعر">
+  <input id="qt" type="number" placeholder="الكمية (اللي هتتضاف)"><label class="sm">تاريخ الصلاحية</label><input id="ex" type="date">
+  <button class="b w" onclick="saveMed()">حفظ</button></div>
+  <input id="f" placeholder="بحث في الأدوية" oninput="listMeds()"><div class="card" id="ml"></div>`;
+  listMeds();
+}
+function fillFromCode(c){const m=meds.find(x=>x.barcode===c);if(m){$('#nm').value=m.name;$('#pr').value=m.price;$('#ex').value=m.expiry||'';toast('دوا موجود: هتزود الكمية')}}
+async function saveMed(){
+  const bc=$('#bc').value.trim()||null,nm=$('#nm').value.trim(),pr=+$('#pr').value,qt=parseInt($('#qt').value||'0'),ex=$('#ex').value||null;
+  if(!nm)return toast('اكتب الاسم');
+  const old=bc&&meds.find(x=>x.barcode===bc);
+  if(old){
+    if(qt>0){const {error}=await sb.rpc('add_stock',{p_id:old.id,p_qty:qt,p_expiry:ex});if(error)return err(error)}
+    if(me.role==='owner'){const {error}=await sb.from('medicines').update({name:nm,price:pr,expiry:ex}).eq('id',old.id);if(error)return err(error)}
+  }else{const {error}=await sb.from('medicines').insert({barcode:bc,name:nm,price:pr,qty:qt,expiry:ex});if(error)return err(error)}
+  toast('تم الحفظ');await loadMeds();medsView();
+}
+function expTag(d){if(!d)return'';const days=Math.floor((new Date(d)-new Date())/864e5);
+  return days<0?'<span class="tag">منتهي</span>':days<=60?`<span class="tag y">باقي ${days} يوم</span>`:''}
+function listMeds(){
+  const q=($('#f')?.value||'').toLowerCase();
+  $('#ml').innerHTML=meds.filter(m=>!q||m.name.toLowerCase().includes(q)||(m.barcode||'').includes(q)).map(m=>
+   `<div class="m"><span>${E(m.name)} ${expTag(m.expiry)}${m.qty<=5?'<span class="tag">قرب يخلص</span>':''}<br><span class="sm">${E(m.barcode||'')} · صلاحية ${E(m.expiry||'-')}</span></span>
+   <span style="text-align:left"><b>${money(m.price)}</b><br>كمية ${m.qty}${me.role==='owner'?` <a href="#" onclick="delMed(${m.id});return false">🗑</a>`:''}</span></div>`).join('')||'<div class="sm">مفيش أدوية</div>';
+}
+async function delMed(id){if(!confirm('تحذف الدوا؟'))return;const {error}=await sb.from('medicines').delete().eq('id',id);if(error)return err(error);await loadMeds();listMeds()}
+// ---- shift ----
+async function shiftView(){
+  if(!shift){$('#v').innerHTML=`<div class="card">مفيش شيفت مفتوح.<button class="b w" onclick="startShift()">▶️ ابدأ الشيفت</button></div>`;return}
+  const {data}=await sb.from('sales').select('total').eq('shift_id',shift.id);
+  const t=(data||[]).reduce((a,x)=>a+ +x.total,0);
+  $('#v').innerHTML=`<div class="card"><div class="sm">بدأ ${new Date(shift.started_at).toLocaleString('ar-EG')}</div>
+  <div>عدد البيعات: <b>${(data||[]).length}</b></div><div>الإجمالي: <span class="big">${money(t)}</span></div>
+  <button class="b r w" onclick="endShift()">⏹ قفل الشيفت</button></div>`;
+}
+async function startShift(){const {error}=await sb.rpc('start_shift');if(error)return err(error);await loadShift();shiftView()}
+async function endShift(){if(!confirm('تقفل الشيفت؟'))return;const {data,error}=await sb.rpc('close_shift');if(error)return err(error);
+  shift=null;cart=[];alert(`تم قفل الشيفت\nعدد البيعات: ${data.sales_count}\nالإجمالي: ${money(data.total)}`);shiftView()}
+// ---- report ----
+async function repView(day){
+  day=day||new Date().toLocaleDateString('en-CA');
+  const a=new Date(day+'T00:00:00').toISOString(),b=new Date(new Date(day+'T00:00:00').getTime()+864e5).toISOString();
+  const [{data:sales},{data:shifts},{data:profs}]=await Promise.all([
+    sb.from('sales').select('id,total,user_id,shift_id,created_at').gte('created_at',a).lt('created_at',b),
+    sb.from('shifts').select('*').gte('started_at',a).lt('started_at',b).order('started_at'),
+    sb.from('profiles').select('id,name')]);
+  const nm=id=>(profs.find(p=>p.id===id)||{}).name||'?';
+  const tot=sales.reduce((s,x)=>s+ +x.total,0);
+  const low=meds.filter(m=>m.qty<=5),exp=meds.filter(m=>m.expiry&&Math.floor((new Date(m.expiry)-new Date())/864e5)<=60);
+  $('#v').innerHTML=`<input type="date" value="${day}" onchange="repView(this.value)">
+  <div class="card"><b>آخر ٧ أيام</b><canvas id="ch" height="160"></canvas></div>
+  <div class="row"><button class="b" onclick="xlsxReport('${day}')">📥 Excel</button><button class="b" onclick="pdfReport('${day}')">📄 PDF</button></div>
+  <div class="card"><div>مبيعات اليوم</div><div class="big">${money(tot)}</div><div class="sm">${sales.length} عملية</div></div>
+  <div class="card"><b>الشيفتات</b>${shifts.map(s=>{const ss=sales.filter(x=>x.shift_id===s.id);const t=ss.reduce((q,x)=>q+ +x.total,0);
+    return `<div class="m"><span>${E(nm(s.user_id))}<br><span class="sm">${new Date(s.started_at).toLocaleTimeString('ar-EG')} → ${s.ended_at?new Date(s.ended_at).toLocaleTimeString('ar-EG'):'مفتوح'}</span></span><span><b>${money(t)}</b><br><span class="sm">${ss.length} بيعة</span></span></div>`}).join('')||'<div class="sm">مفيش شيفتات</div>'}</div>
+  <div class="card"><b>نواقص (٥ أو أقل)</b>${low.map(m=>`<div class="m"><span>${E(m.name)}</span><b>${m.qty}</b></div>`).join('')||'<div class="sm">مفيش</div>'}</div>
+  <div class="card"><b>صلاحية قربت أو انتهت</b>${exp.map(m=>`<div class="m"><span>${E(m.name)}</span><span>${E(m.expiry)} ${expTag(m.expiry)}</span></div>`).join('')||'<div class="sm">مفيش</div>'}</div>`;
+  window._rep={day,sales,shifts,nm,tot,low,exp};drawChart();
+}
+async function drawChart(){
+  const from=new Date(Date.now()-6*864e5);from.setHours(0,0,0,0);
+  const {data}=await sb.from('sales').select('total,created_at').gte('created_at',from.toISOString());
+  const days=[...Array(7)].map((_,i)=>new Date(from.getTime()+i*864e5));
+  const key=d=>d.toLocaleDateString('en-CA');const sums={};(data||[]).forEach(s=>{const k=key(new Date(s.created_at));sums[k]=(sums[k]||0)+ +s.total});
+  if(window._ch)window._ch.destroy();
+  window._ch=new Chart($('#ch'),{type:'bar',data:{labels:days.map(d=>d.toLocaleDateString('ar-EG',{weekday:'short',day:'numeric'})),datasets:[{label:'المبيعات',data:days.map(d=>sums[key(d)]||0),backgroundColor:'#0f766e'}]},options:{plugins:{legend:{display:false}}}});
+}
+// ---- export ----
+function dl(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+async function xlsxReport(day){
+  const r=window._rep;const wb=new ExcelJS.Workbook();wb.views=[{rightToLeft:true}];
+  const a=wb.addWorksheet('الشيفتات');a.addRow(['الموظف','بداية','نهاية','عدد البيعات','الإجمالي']);
+  r.shifts.forEach(s=>{const ss=r.sales.filter(x=>x.shift_id===s.id);a.addRow([r.nm(s.user_id),new Date(s.started_at).toLocaleString('ar-EG'),s.ended_at?new Date(s.ended_at).toLocaleString('ar-EG'):'مفتوح',ss.length,ss.reduce((q,x)=>q+ +x.total,0)])});
+  a.addRow(['الإجمالي','','',r.sales.length,r.tot]);
+  const m=wb.addWorksheet('المخزون');m.addRow(['الاسم','الباركود','السعر','الكمية','الصلاحية']);
+  meds.forEach(x=>m.addRow([x.name,x.barcode||'',+x.price,x.qty,x.expiry||'']));
+  [a,m].forEach(w=>{w.getRow(1).font={bold:true};w.columns.forEach(c=>c.width=18)});
+  dl(new Blob([await wb.xlsx.writeBuffer()],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),'sidalaty-'+day+'.xlsx');
+}
+// PDF بالعربي: بنرسم النص على canvas (عشان الحروف تتشكل صح) وبعدين نحطه صورة في الـ PDF
+function pdfFromLines(lines,name,w=80){
+  const lh=26,pad=14,H=lines.length*lh+pad*2,W=360;const cv=document.createElement('canvas');cv.width=W*2;cv.height=H*2;
+  const g=cv.getContext('2d');g.scale(2,2);g.fillStyle='#fff';g.fillRect(0,0,W,H);g.fillStyle='#000';g.direction='rtl';
+  lines.forEach((l,i)=>{const y=pad+(i+1)*lh-8;g.font=(l.b?'bold ':'')+'16px Tahoma,sans-serif';
+    g.textAlign='right';g.fillText(l.r,W-pad,y);if(l.l!=null){g.textAlign='left';g.fillText(l.l,pad,y)}});
+  const mm=w,hh=H*mm/W;const {jsPDF}=window.jspdf;const d=new jsPDF({unit:'mm',format:[mm,Math.max(hh,40)]});
+  d.addImage(cv.toDataURL('image/png'),'PNG',0,0,mm,hh);d.save(name);
+}
+function receiptPDF(lines){
+  let t=0;const L=[{r:'صيدليتي',b:1},{r:new Date().toLocaleString('ar-EG')},{r:'------------------------------'}];
+  lines.forEach(x=>{t+=x.qty*x.price;L.push({r:x.name+' × '+x.qty,l:(x.qty*x.price).toFixed(2)})});
+  L.push({r:'------------------------------'},{r:'الإجمالي',l:t.toFixed(2)+' ج',b:1},{r:'شكراً لزيارتكم'});
+  pdfFromLines(L,'receipt-'+Date.now()+'.pdf');
+}
+function pdfReport(day){
+  const r=window._rep;const L=[{r:'صيدليتي: تقرير '+day,b:1},{r:'إجمالي المبيعات',l:r.tot.toFixed(2)+' ج',b:1},{r:'عدد العمليات',l:String(r.sales.length)},{r:'--- الشيفتات ---'}];
+  r.shifts.forEach(s=>{const ss=r.sales.filter(x=>x.shift_id===s.id);L.push({r:r.nm(s.user_id)+' ('+ss.length+')',l:ss.reduce((q,x)=>q+ +x.total,0).toFixed(2)})});
+  L.push({r:'--- نواقص ---'});r.low.slice(0,25).forEach(m=>L.push({r:m.name,l:String(m.qty)}));
+  L.push({r:'--- صلاحية قربت ---'});r.exp.slice(0,25).forEach(m=>L.push({r:m.name,l:m.expiry}));
+  pdfFromLines(L,'report-'+day+'.pdf',110);
+}
+// ---- staff ----
+async function staffView(){
+  const {data}=await sb.from('profiles').select('*').order('created_at');
+  $('#v').innerHTML=`<div class="card"><b>إضافة موظف</b><div class="sm">الموظف الجديد بيبقى غير مفعل لحد ما تفعله انت</div><input id="su" placeholder="اسم المستخدم (إنجليزي بدون مسافات)" autocapitalize="none"><input id="sn" placeholder="الاسم"><input id="sp" placeholder="كلمة السر (٦ حروف على الأقل)">
+  <button class="b w" onclick="addStaff()">إضافة</button></div>
+  <div class="card">${data.map(p=>`<div class="m"><span>${E(p.name)}<br><span class="sm">${E(p.username)} · ${p.role==='owner'?'مالك':'موظف'}</span></span>
+  ${p.role==='staff'?`<button class="b ${p.active?'r':''}" onclick="togStaff('${p.id}',${!p.active})">${p.active?'إيقاف':'تفعيل'}</button>`:''}</div>`).join('')}</div>`;
+}
+async function addStaff(){
+  const u=$('#su').value.trim().toLowerCase();if(!/^[a-z0-9._-]+$/.test(u))return toast('اسم المستخدم إنجليزي بدون مسافات');
+  const {error}=await sb.rpc('create_staff',{p_username:u,p_password:$('#sp').value,p_name:$('#sn').value.trim()||u});
+  if(error)return err(error);toast('تمت الإضافة: فعّله من القائمة');staffView();
+}
+async function togStaff(id,a){const {error}=await sb.rpc('set_staff_active',{p_id:id,p_active:a});if(error)return err(error);staffView()}
+// تسجيل خروج تلقائي بعد ٣٠ دقيقة خمول
+let idle;function rst(){clearTimeout(idle);idle=setTimeout(()=>{if(me)logout()},30*60*1000)}
+['click','touchstart','keydown'].forEach(e=>addEventListener(e,rst));rst();
+init();
+</script></body></html>
