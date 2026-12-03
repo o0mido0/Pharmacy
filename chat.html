@@ -12,7 +12,10 @@ button{padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#ff
 </style></head><body><div class="w"><h3>💬 صيدليتي - دردشة الصيدليات</h3><div id="app"></div>
 <div class="ft">حقوق محفوظة لـ محمد يحي 01016103131</div></div>
 <script>
-const sb=supabase.createClient("https://zlfgkcnnpulwndsmxatz.supabase.co","sb_publishable_mMiTQVW7IeDkIDac244RDw_3zheMNVu");
+const hp=new URLSearchParams(location.hash.slice(1));let U=hp.get('u'),K=hp.get('k');
+if(U&&K){localStorage.setItem('sd_chat_cfg',JSON.stringify({U,K}))}else{try{({U,K}=JSON.parse(localStorage.getItem('sd_chat_cfg')||'{}'))}catch(e){}}
+if(!U||!K){document.body.innerHTML='<p style="padding:20px;font-family:sans-serif">الرابط ناقص. اطلب من الصيدلية رابط الدعوة تاني.</p>';throw new Error('no cfg')}
+const sb=supabase.createClient(U,K);
 const $=s=>document.querySelector(s),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let uid=null,timer=null;
 function msg(t){alert(t)}

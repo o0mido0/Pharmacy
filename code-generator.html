@@ -1,0 +1,43 @@
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>مولّد أكواد صيدليتي (للمالك فقط)</title>
+<style>body{font-family:system-ui,Tahoma,sans-serif;background:#f1f5f9;margin:0;padding:12px;max-width:560px;margin:auto}.c{background:#fff;border-radius:12px;padding:12px;margin:10px 0;box-shadow:0 1px 3px #0001}
+input,textarea{width:100%;box-sizing:border-box;padding:10px;margin:5px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:15px}button{padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;margin:3px 0;width:100%}button.g{background:#64748b}
+.sm{font-size:13px;color:#64748b}.w{background:#fef3c7;color:#92400e;padding:8px;border-radius:8px;font-size:13px}pre{white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left;font-size:12px}</style></head><body>
+<h3>🔑 مولّد أكواد التفعيل - صيدليتي</h3>
+<div class="w">الصفحة دي مفيهاش أي سر. المفتاح الخاص (private-key.json) هو السر الوحيد: احفظه عندك ومترفعوش على GitHub ومتبعتوش لحد. اللي معاه المفتاح ده يقدر يعمل أكواد.</div>
+<div class="c"><b>١) مرة واحدة: إنشاء المفاتيح</b><div class="sm">بتعمل المفتاح الخاص (احتفظ بيه) وملف license.json (ارفعه جنب index.html).</div><button onclick="mk()">إنشاء مفاتيح جديدة</button><div id="o1"></div></div>
+<div class="c"><b>٢) إصدار كود لصيدلية</b>
+<textarea id="pk" rows="3" placeholder="الصق محتوى private-key.json هنا (أو اختار الملف)"></textarea><input type="file" id="pf" accept=".json">
+<input id="nm" placeholder="اسم الصيدلية"><input id="url" dir="ltr" placeholder="Project URL بتاع الصيدلية (https://xxxx.supabase.co)"><input id="ex" type="date"><div class="sm">تاريخ الانتهاء اختياري. سيبه فاضي لكود بدون انتهاء.</div>
+<button onclick="mkcode()">إصدار الكود</button><div id="o2"></div></div>
+<div class="c"><b>٣) إلغاء كود وتحديث license.json</b><div class="sm">اكتب رقم الكود (id) اللي عايز تلغيه، مفصولين بفاصلة، وهينزل license.json جديد ترفعه على GitHub. التطبيق بيتأكد منه عند الفتح.</div>
+<textarea id="rv" rows="2" dir="ltr" placeholder="id1,id2"></textarea><button onclick="mklic()">تنزيل license.json</button><div id="o3"></div></div>
+<div class="c"><b>الأكواد اللي اتصدرت من الجهاز ده</b><pre id="log"></pre></div>
+<script>
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const $=s=>document.querySelector(s);
+function dl(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));a.download=name;a.click()}
+function pubOf(j){return {kty:'EC',crv:'P-256',x:j.x,y:j.y,ext:true}}
+async function mk(){
+  const kp=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const priv=await crypto.subtle.exportKey('jwk',kp.privateKey);
+  $('#pk').value=JSON.stringify(priv);
+  dl('private-key.json',JSON.stringify(priv));
+  dl('license.json',JSON.stringify({pub:pubOf(priv),revoked:[]},null,1));
+  $('#o1').innerHTML='<div class="sm" style="color:#166534">اتنزل ملفين: private-key.json (سر، احفظه) و license.json (ارفعه على GitHub جنب index.html).</div>';
+}
+$('#pf').onchange=async e=>{$('#pk').value=await e.target.files[0].text()};
+async function priv(){try{const j=JSON.parse($('#pk').value);return {j,key:await crypto.subtle.importKey('jwk',j,{name:'ECDSA',namedCurve:'P-256'},false,['sign'])}}catch(e){alert('المفتاح الخاص مش صحيح');throw e}}
+async function mkcode(){
+  const {key}=await priv();const nm=$('#nm').value.trim(),u=$('#url').value.trim();
+  let ref='';try{ref=new URL(u).hostname.split('.')[0]}catch(e){}
+  if(!nm||!ref)return alert('اكتب اسم الصيدلية و Project URL صح');
+  const id=b64u(crypto.getRandomValues(new Uint8Array(5)));
+  const pl=new TextEncoder().encode(JSON.stringify({i:id,n:nm,p:ref,e:$('#ex').value||''}));
+  const sig=await crypto.subtle.sign({name:'ECDSA',hash:{name:'SHA-256'}},key,pl);
+  const code=b64u(pl)+'.'+b64u(sig);
+  $('#o2').innerHTML='<div class="sm">رقم الكود (id): <b>'+id+'</b></div><pre id="cd">'+code+'</pre><button class="g" onclick="navigator.clipboard.writeText(document.getElementById(\'cd\').textContent)">نسخ الكود</button>';
+  const L=JSON.parse(localStorage.getItem('sd_issued')||'[]');L.push(id+' | '+nm+' | '+ref+' | '+($('#ex').value||'بدون انتهاء'));localStorage.setItem('sd_issued',JSON.stringify(L));showlog();
+}
+async function mklic(){const {j}=await priv();const rv=$('#rv').value.split(/[,\s]+/).filter(Boolean);dl('license.json',JSON.stringify({pub:pubOf(j),revoked:rv},null,1));$('#o3').innerHTML='<div class="sm" style="color:#166534">اتنزل license.json. ارفعه على GitHub مكان القديم.</div>'}
+function showlog(){$('#log').textContent=JSON.parse(localStorage.getItem('sd_issued')||'[]').join('\n')||'لسه مفيش'}showlog();
+</script></body></html>
