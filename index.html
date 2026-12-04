@@ -87,12 +87,13 @@ setTimeout(hideSplash,12000);
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
 <script>
-const APP_VERSION='2026.12.04.6';
+const APP_VERSION='2026.12.05.1';
 function logErr(m){try{const a=JSON.parse(localStorage.getItem('sd_errlog')||'[]');a.push({t:new Date().toISOString(),m:String(m).slice(0,300)});localStorage.setItem('sd_errlog',JSON.stringify(a.slice(-20)))}catch(e){}}
 addEventListener('error',e=>logErr((e.message||'error')+(e.lineno?' @'+e.lineno:'')));
 addEventListener('unhandledrejection',e=>logErr('rej '+((e.reason&&e.reason.message)||e.reason)));
 let SUPABASE_URL='',SUPABASE_KEY='',sb=null;
-const CFG=(()=>{try{return JSON.parse(localStorage.getItem('sd_cfg')||'null')}catch(e){return null}})();
+const BAKED_CFG={url:'https://zlfgkcnnpulwndsmxatz.supabase.co',key:'sb_publishable_mMiTQVW7IeDkIDac244RDw_3zheMNVu',n:'صيدليتي'};
+const CFG=(()=>{try{return JSON.parse(localStorage.getItem('sd_cfg')||'null')||BAKED_CFG}catch(e){return BAKED_CFG}})();
 if(CFG&&CFG.url&&CFG.key){SUPABASE_URL=CFG.url;SUPABASE_KEY=CFG.key;sb=supabase.createClient(SUPABASE_URL,SUPABASE_KEY)}
 function hookWrites(){
   if(!sb||sb.__h)return;sb.__h=1;
@@ -105,20 +106,144 @@ function hookWrites(){
 hookWrites();
 const db=new Dexie('sidalaty');db.version(1).stores({meds:'id',queue:'++qid',kv:'k'});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+
+// ---- offline ops queue (كل عملية بتتحفظ على الجهاز الأول وبعدين بتتبعت) ----
+const netErr=e=>{const t=String((e&&e.message)||e||'');return !navigator.onLine||/fetch|network|load failed|timeout|abort|offline|jwt|token|session|401/i.test(t)};
+const uid=()=>(crypto.randomUUID?crypto.randomUUID():'r'+Date.now()+Math.random().toString(36).slice(2));
+const mk=x=>{x.ref=uid();x.ts=Date.now();if(me)x.uid=me.id;return x};
 async function pending(){return db.queue.count()}
-async function syncQueue(){
-  if(!navigator.onLine||!me)return;
-  const q=await db.queue.toArray();let ok=0;
-  for(const x of q){const {error}=await sb.rpc('make_sale',{p_items:x.items,p_customer:x.cust||null,p_paid:x.paid??null,p_discount:x.disc||0});
-    if(error){if(String(error.message).includes('insufficient')||String(error.message).includes('bad item')){await db.queue.delete(x.qid);toast('بيعة أوفلاين اتلغت: المخزون مش كفاية')}else break}
-    else{await db.queue.delete(x.qid);ok++}}
-  if(ok){toast('اتزامنت '+ok+' بيعة أوفلاين');await loadMeds()}
+async function failedList(){return (await db.kv.get('failed'))?.v||[]}
+async function addFailed(x,msg){const l=await failedList();l.push({op:x,msg,ts:Date.now()});await db.kv.put({k:'failed',v:l})}
+async function saveMedsLocal(){await db.meds.clear();await db.meds.bulkPut(meds.map(x=>({...x,cost:undefined,supplier_id:undefined})))}
+const errMsg=e=>{const t=String((e&&e.message)||e||'');return t.includes('insufficient')?'الكمية في المخزون مش كفاية':t.includes('no open shift')?'مفيش شيفت مفتوح':t.includes('no permission')?'مفيش صلاحية':t.includes('duplicate')?'الباركود موجود قبل كده':t};
+function localApply(x,map){
+  const op=x.op||'sale';map=map||{};
+  if(op==='sale'){(x.items||[]).forEach(i=>{const m=meds.find(z=>z.id===(map[i.id]||i.id));if(m)deductLocal(m,i.unit==='strip'?'s':'b',i.qty)})}
+  else if(op==='med'){
+    if(x.mode==='new'){if(!meds.find(z=>z.client_ref===x.ref||z.id===map[x.temp]))meds.push({...x.row,id:x.temp,client_ref:x.ref,loose:0,cost:x.co})}
+    else{const m=meds.find(z=>z.id===(map[x.id]||x.id));if(m){if(x.qt>0){m.qty+=x.qt;if(x.ex)m.expiry=x.ex}if(x.upd)Object.assign(m,{name:x.nm,price:x.pr,expiry:x.ex,active_ingredient:x.ai});if(x.units){m.strips_per_box=x.spb;m.strip_price=x.sp}}}
+  }
 }
-addEventListener('online',()=>syncQueue().then(()=>me&&render()));
+async function applyPending(){const q=await db.queue.orderBy('qid').toArray();if(!q.length)return;const map=(await db.kv.get('idmap'))?.v||{};q.forEach(x=>localApply(x,map))}
+async function runMed(x,map){
+  if(x.mode==='new'){
+    let id=map[x.temp];
+    if(!id){const f=await sb.from('medicines').select('id').eq('client_ref',x.ref).limit(1);if(f.error)return f;id=f.data&&f.data[0]&&f.data[0].id}
+    if(!id){const r=await sb.from('medicines').insert({...x.row,client_ref:x.ref}).select('id').single();if(r.error)return r;id=r.data.id}
+    map[x.temp]=id;
+    if(x.co!=null){const r=await sb.from('medicine_costs').upsert({medicine_id:id,cost:x.co,supplier_id:x.su});if(r.error)return r}
+    return {};
+  }
+  const id=map[x.id]||x.id;
+  if(x.qt>0){const r=await sb.rpc('add_stock2',{p_id:id,p_qty:x.qt,p_expiry:x.ex,p_ref:x.ref});if(r.error)return r}
+  if(x.upd){const r=await sb.rpc('update_medicine',{p_id:id,p_name:x.nm,p_price:x.pr,p_expiry:x.ex,p_ai:x.ai,p_offer_price:x.offp,p_offer_until:x.offu});if(r.error)return r}
+  if(x.units){const r=await sb.rpc('set_med_units',{p_id:id,p_spb:x.spb,p_strip_price:x.sp});if(r.error)return r}
+  if(x.co!=null){const r=await sb.from('medicine_costs').upsert({medicine_id:id,cost:x.co,supplier_id:x.su});if(r.error)return r}
+  return {};
+}
+async function runOp(x,map){
+  const op=x.op||'sale';let res;
+  try{
+    if(op==='sale')res=await sb.rpc('make_sale',{p_items:x.items.map(i=>({...i,id:map[i.id]||i.id})),p_customer:x.cust||null,p_paid:x.paid??null,p_discount:x.disc||0,p_ref:x.ref||null});
+    else if(op==='start_shift')res=await sb.rpc('start_shift',{p_opening:x.opening||0});
+    else if(op==='close_shift')res=await sb.rpc('close_shift',{p_cash:x.cash});
+    else if(op==='expense')res=await sb.rpc('add_expense',{p_amount:x.amount,p_note:x.note||'',p_ref:x.ref});
+    else if(op==='med')res=await runMed(x,map);
+    else return {fail:1,msg:'عملية مش معروفة'};
+  }catch(e){res={error:e}}
+  if(res&&res.error)return netErr(res.error)?{net:1}:{fail:1,msg:errMsg(res.error)};
+  return {ok:1,data:res&&res.data};
+}
+let syncP=null;
+function syncQueue(){if(syncP)return syncP;syncP=(async()=>{try{return await syncInner()}catch(e){logErr(e.message||e);return {ok:0,fails:[],data:{}}}finally{syncP=null;updNet()}})();return syncP}
+async function syncInner(){
+  const out={ok:0,fails:[],data:{}};
+  if(!sb||!me||!navigator.onLine)return out;
+  const q=await db.queue.orderBy('qid').toArray();if(!q.length)return out;
+  const map=(await db.kv.get('idmap'))?.v||{};
+  for(const x of q){
+    if(x.uid&&x.uid!==me.id)continue;
+    const r=await runOp(x,map);
+    if(r.net)break;
+    await db.queue.delete(x.qid);
+    if(r.fail){await addFailed(x,r.msg);out.fails.push({ref:x.ref,msg:r.msg})}else{out.ok++;out.data[x.ref]=r.data}
+  }
+  await db.kv.put({k:'idmap',v:map});
+  if(out.ok||out.fails.length){await loadMeds();await loadShift();if(out.ok)cacheStats()}
+  return out;
+}
+// يرجّع {s:'synced'|'queued'|'fail',data,msg}
+async function submitOp(x){
+  const qid=await db.queue.add(x);let r={ok:0,fails:[],data:{}};
+  if(navigator.onLine){r=await syncQueue();if(await db.queue.get(qid)&&navigator.onLine){const r2=await syncQueue();r={ok:r.ok+r2.ok,fails:r.fails.concat(r2.fails),data:{...r.data,...r2.data}}}}
+  updNet();
+  if(await db.queue.get(qid))return {s:'queued'};
+  const f=r.fails.find(z=>z.ref===x.ref);
+  if(f){const l=(await failedList()).filter(z=>z.op.ref!==x.ref);await db.kv.put({k:'failed',v:l});updNet();return {s:'fail',msg:f.msg}}
+  return {s:'synced',data:r.data[x.ref]};
+}
+const QMSG='⏳ اتحفظ على الجهاز بس (معلّق). هيتبعت لوحده لما النت يرجع';
+async function updNet(){
+  const n=await pending(),f=(await failedList()).length;
+  const e=$('#net');if(e)e.textContent=(navigator.onLine?'':'📴 أوفلاين ')+(n?'· معلق '+n:'');
+  const b=$('#nb');if(!b)return;
+  const st=c=>`padding:8px 12px;font-size:14px;${c}`;let h='';
+  if(!navigator.onLine)h=`<div style="${st('background:#fde68a;color:#78350f')}">📴 مفيش نت. الشغل شغال والبيانات بتتسجل على الجهاز${n?' ('+n+' عملية معلّقة)':''} وهتتبعت لوحدها لما النت يرجع. متعملش خروج.</div>`;
+  else if(n)h=`<div style="${st('background:#dbeafe;color:#1e3a8a')}">⏳ ${n} عملية لسه ما اتبعتتش للسيرفر <a href="#" onclick="syncQueue().then(()=>go(tab));return false">جرّب دلوقتي</a></div>`;
+  if(f)h+=`<div style="${st('background:#fee2e2;color:#991b1b')}">⚠️ ${f} عملية فشلت وما اتسجلتش <a href="#" onclick="failView();return false">شوفها</a></div>`;
+  b.innerHTML=h;
+}
+function opDesc(x){const op=x.op||'sale';
+  if(op==='sale')return 'بيع: '+((x.lines||[]).map(l=>l.name+' ×'+l.qty).join('، ')||'فاتورة')+(x.total!=null?' · '+money(x.total):'');
+  if(op==='med')return 'دوا: '+(x.nm||(x.row&&x.row.name)||'');
+  if(op==='expense')return 'منصرف '+money(x.amount)+' '+(x.note||'');
+  if(op==='start_shift')return 'بداية شيفت';if(op==='close_shift')return 'قفل شيفت';return op}
+async function failView(){
+  const l=await failedList();
+  modal(`<b>⚠️ عمليات فشلت</b><div class="sm">دي عمليات اتعملت على الجهاز ومقدرتش تتسجل على السيرفر. راجعها وسجلها تاني بإيدك لو لسه مطلوبة.</div>`+
+   (l.map((f,i)=>`<div class="card" style="background:#fff7ed"><div>${E(opDesc(f.op))}</div><div class="sm" style="color:#b91c1c">السبب: ${E(f.msg)}</div><div class="sm">${new Date(f.ts).toLocaleString('ar-EG')}</div><button class="b g w" onclick="failDel(${i})">تم، امسحها من القايمة</button></div>`).join('')||'<div class="sm">مفيش</div>')+`<button class="b g w" onclick="$('#cmod').remove()">قفل</button>`);
+}
+async function failDel(i){const l=await failedList();l.splice(i,1);await db.kv.put({k:'failed',v:l});$('#cmod')&&$('#cmod').remove();updNet();if(l.length)failView()}
+async function cacheStats(){
+  if(!navigator.onLine||!me)return;
+  try{
+    const a=new Date();a.setHours(0,0,0,0);const b=new Date(a);b.setDate(b.getDate()+1);
+    const sl=await sb.from('sales').select('total').gte('created_at',a.toISOString()).lt('created_at',b.toISOString());
+    if(!sl.error&&sl.data)await db.kv.put({k:'homeStats',v:{day:a.toDateString(),tot:sl.data.reduce((s,x)=>s+ +x.total,0),n:sl.data.length}});
+    if(shift&&!shift.local){const st=await shiftServer();if(st)await db.kv.put({k:'shiftBase',v:{...st,id:shift.id}})}
+  }catch(e){}
+}
+async function shiftServer(){
+  const [{data,error},{data:ex,error:e2},{data:exp,error:e3}]=await Promise.all([sb.from('sales').select('total,paid').eq('shift_id',shift.id),sb.from('expenses').select('*').eq('shift_id',shift.id).order('created_at'),sb.rpc('shift_expected',{p_shift:shift.id})]);
+  if(error||e2||e3||!data)return null;
+  return {n:data.length,total:data.reduce((a,x)=>a+ +x.total,0),expected:+exp,exp:ex||[]};
+}
+async function shiftStats(){
+  const loc=await db.queue.toArray();
+  const ls=loc.filter(x=>(x.op||'sale')==='sale'),le=loc.filter(x=>x.op==='expense');
+  const add={n:ls.length,total:ls.reduce((a,x)=>a+(+x.total||0),0),paid:ls.reduce((a,x)=>a+(x.cust?Math.min(+x.total||0,+x.paid||0):(+x.total||0)),0),exp:le.reduce((a,x)=>a+ +x.amount,0),list:le.map(x=>({note:x.note,amount:x.amount,created_at:new Date(x.ts).toISOString(),local:1}))};
+  let base=null,cached=false;
+  if(navigator.onLine&&shift&&!shift.local){base=await shiftServer();if(base)await db.kv.put({k:'shiftBase',v:{...base,id:shift.id}})}
+  if(!base){const c=(await db.kv.get('shiftBase'))?.v;if(c&&shift&&c.id===shift.id){base=c;cached=true}else{base={n:0,total:0,expected:+(shift&&shift.opening_cash)||0,exp:[]};cached=!!(shift&&!shift.local)}}
+  return {n:base.n+add.n,total:base.total+add.total,expected:base.expected+add.paid-add.exp,exp:[...base.exp,...add.list],approx:cached||!!(add.n||add.list.length),pend:add.n+add.list.length};
+}
+addEventListener('online',()=>{updNet();syncQueue().then(()=>{if(me)render()})});
+addEventListener('offline',()=>{updNet()});
+setInterval(()=>{if(me&&navigator.onLine)pending().then(n=>{if(n)syncQueue()})},20000);
 let chatTimer=null,chatPartner=null,chatPs={};
 let me=null,shift=null,cart=[],tab='home',scanner=null,meds=[],custs=[],sups=[],selCust='',branches=[],settings={},dAmt=0,dPct=0;
 const can=p=>!!me&&(me.role==='owner'||(me.perms&&me.perms[p]!==undefined?!!me.perms[p]:['returns','credit','expenses'].includes(p)));
 const effPrice=m=>(m.offer_price!=null&&(!m.offer_until||m.offer_until>=new Date().toLocaleDateString('en-CA')))?+m.offer_price:+m.price;
+const spbOf=m=>Math.max(1,+m.strips_per_box||1);
+const stripPrice=m=>(m.strip_price!=null&&m.strip_price!=='')?+m.strip_price:Math.round(effPrice(m)/spbOf(m)*100)/100;
+const unitPrice=(m,u)=>u==='s'?stripPrice(m):effPrice(m);
+const stockStrips=m=>m.qty*spbOf(m)+(+m.loose||0);
+const stockTxt=m=>spbOf(m)>1?(m.qty+' علبة'+(m.loose?' + '+m.loose+' شريط':'')):String(m.qty);
+const hasStock=m=>m.qty>0||(spbOf(m)>1&&(+m.loose||0)>0);
+const defU=m=>m.qty>0?'b':'s';
+function deductLocal(m,u,q){if(u!=='s'){m.qty-=q;return}const s=spbOf(m),l=+m.loose||0;if(l>=q){m.loose=l-q;return}const need=q-l,boxes=Math.ceil(need/s);m.qty-=boxes;m.loose=boxes*s-need}
+function cartOk(){const by={};cart.forEach(c=>{(by[c.id]=by[c.id]||{b:0,s:0})[c.u]+=c.qty});
+  for(const id in by){const m=meds.find(x=>String(x.id)===id),t=by[id];if(!m||t.b>m.qty||t.b*spbOf(m)+t.s>stockStrips(m))return m?m.name:'?'}return ''}
 const brName=id=>(branches.find(b=>b.id==id)||{}).name||'';
 const $=s=>document.querySelector(s);
 const E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -255,7 +380,7 @@ async function bkStatus(sel){
   const ago=mins<60?mins+' دقيقة':mins<1440?Math.round(mins/60)+' ساعة':Math.round(mins/1440)+' يوم';
   e2.innerHTML=`<span style="color:${mins<=15?'#166534':'#b91c1c'}">☁️ آخر نسخة ناجحة من ${ago}${mins>15?' (راجع سكربت جوجل درايف)':''}</span>`;
 }
-function diagWa(){return localStorage.getItem('sd_diag_wa')||''}
+function diagWa(){return ''}
 function errLogView(){
   let a=[];try{a=JSON.parse(localStorage.getItem('sd_errlog')||'[]')}catch(e){}
   const nm=(CFG&&CFG.n)||'';
@@ -264,37 +389,21 @@ function errLogView(){
   modal(`<b>🐞 آخر ${a.length} أخطاء</b><div class="sm" style="margin:6px 0">ده النص اللي هيتبعت بالظبط، مفيهوش بيانات أدوية ولا مبيعات:</div>
    <pre dir="auto" style="white-space:pre-wrap;word-break:break-word;background:#f1f5f9;padding:8px;border-radius:8px;font-size:12px;max-height:40vh;overflow:auto">${E(txt)}</pre>`+
    (num?`<div class="sm">هيتفتح واتساب على الرقم: <b dir="ltr">+${E(num)}</b></div><a class="b w" style="display:block;text-align:center;text-decoration:none;background:#16a34a" target="_blank" href="https://wa.me/${num}?text=${encodeURIComponent(txt)}">📲 افتح واتساب للإرسال</a>`:
-    `<div class="sm" style="color:#b45309">مفيش رقم مستلم محدد. ${me&&me.role==='owner'?'حدده من المزيد > بيانات الربط.':'اطلب من المالك يحدده، أو انسخ النص وابعته بنفسك.'}</div>`)+
+    `<div class="sm" style="color:#b45309">مفيش رقم مستلم محدد. انسخ النص وابعته للمورد.</div>`)+
    `<button class="b g w" onclick="cpy(window._errTxt)">📋 نسخ النص</button><button class="b g w" onclick="localStorage.removeItem('sd_errlog');$('#cmod').remove();toast('اتمسح')">مسح السجل</button><button class="b g w" onclick="$('#cmod').remove()">قفل</button>`);
 }
-function saveDiagWa(){
-  const d=$('#dwa').value.replace(/\D/g,'');
-  if(!d){localStorage.removeItem('sd_diag_wa');return toast('اتمسح الرقم')}
-  const n=waPhone(d);if(n.length<10)return toast('الرقم قصير. اكتبه بالكود الدولي');
-  localStorage.setItem('sd_diag_wa',n);$('#dwa').value=n;toast('اتحفظ الرقم')
-}
-async function linkView(){
-  const c=CFG||{};
-  const d=modal(`<b>🔧 بيانات الربط والنسخ الاحتياطي</b><div class="sm">الصيدلية: ${E(c.n||'-')}${c.e?' · التفعيل لحد '+E(c.e):''}</div>
-   <div class="sm">Project URL</div><div class="m" dir="ltr" style="font-size:13px;word-break:break-all">${E(c.url||'')}</div>
-   <div class="sm">Token النسخ الاحتياطي (للصق في سكربت جوجل درايف)</div><div class="m" dir="ltr" id="bkt" style="font-size:13px;word-break:break-all">...</div>
-   <div class="sm" style="margin-top:8px">رقم واتساب يستلم سجل الأخطاء (بالكود الدولي، مثال 2010xxxxxxxx). فاضي = مفيش إرسال. بيتحفظ على الجهاز ده بس.</div>
-   <div class="row"><input id="dwa" dir="ltr" inputmode="tel" placeholder="رقم الواتساب" value="${E(diagWa())}"><button class="b" style="flex:none" onclick="saveDiagWa()">حفظ</button></div>
-   <div class="btns"><button class="b g" onclick="cpy('${E(c.url||'')}')">نسخ الرابط</button><button class="b g" onclick="cpy('${E(c.key||'')}')">نسخ المفتاح</button><button class="b g" onclick="cpy($('#bkt').textContent)">نسخ التوكن</button></div>
-   ${me.role==='owner'?`<div class="sm" style="margin-top:10px">Google Client ID (للنسخ الاحتياطي على درايف)</div><div class="row"><input id="gcid" dir="ltr" autocapitalize="none" placeholder="xxxx.apps.googleusercontent.com" value="${E(settings.google_client_id||'')}"><button class="b" style="flex:none" onclick="saveGcid()">حفظ</button></div>`:''}
-   <button class="b r w" onclick="resetCfg()">تغيير الربط / كود التفعيل</button><button class="b g w" onclick="$('#cmod').remove()">قفل</button>`);
-  if(me.role==='owner'){const {data}=await sb.rpc('get_backup_token');if($('#bkt'))$('#bkt').textContent=data||'مش متاح (شغّل pharmacy-update2.sql)'}else $('#bkt').textContent='للمالك فقط';
-}
 function cpy(t){navigator.clipboard?navigator.clipboard.writeText(t).then(()=>toast('اتنسخ'),()=>toast('النسخ فشل')):toast('النسخ مش مدعوم')}
-function resetCfg(){if(!confirm('هتدخل كود تفعيل جديد. بيانات الصيدلية على Supabase مش هتتأثر. تكمل؟'))return;actView()}
+async function offlineEnter(){const c=await db.kv.get('me');if(!c)return false;me=c.v;shift=(await db.kv.get('shift'))?.v||null;await loadMeds();await loadAux();render();return true}
 async function init(){
   await computeLic();if(!LIC.ok||!sb)return actView();
+  if(!navigator.onLine&&await offlineEnter())return;
   const {data:{session}}=await sb.auth.getSession();
-  if(!session)return loginView();
-  if(!navigator.onLine){const c=await db.kv.get('me');if(c){me=c.v;shift=(await db.kv.get('shift'))?.v||null;await loadMeds();await loadAux();await computeLic();return render()}return loginView('لازم إنترنت أول مرة')}
+  if(!session)return loginView(await pending()?'لازم تدخل تاني. فيه عمليات معلّقة على الجهاز وهتتبعت بعد الدخول.':'');
+  if(!navigator.onLine)return loginView('لازم إنترنت أول مرة');
   const {data,error}=await sb.rpc('ensure_profile');
+  if(error&&netErr(error)&&await offlineEnter())return;
   if(error||!data||!data.active){await sb.auth.signOut();return loginView('الحساب غير مفعل')}
-  me=data;await db.kv.put({k:'me',v:me});await loadShift();await loadMeds();await loadAux();await computeLic();await syncQueue();render();
+  me=data;await db.kv.put({k:'me',v:me});await syncQueue();await loadShift();await loadMeds();await loadAux();await computeLic();cacheStats();render();
 }
 function loginView(m){
   hideSplash();
@@ -305,12 +414,21 @@ function loginView(m){
 async function login(){
   let u=$('#u').value.trim().toLowerCase();if(!u.includes('@'))u+='@pharmacy.local';
   const {error}=await sb.auth.signInWithPassword({email:u,password:$('#p').value});
-  if(error)return loginView('بيانات الدخول غلط');init();
+  if(error)return loginView(netErr(error)?'مفيش نت. أول دخول لازم يبقى بنت.':'بيانات الدخول غلط');init();
 }
-async function logout(){await sb.auth.signOut();await db.delete().catch(()=>{});location.reload();return;me=null;loginView()}
-async function loadShift(){const {data,error}=await sb.from('shifts').select('*').eq('user_id',me.id).is('ended_at',null).limit(1);if(error)return;shift=data&&data[0]||null;await db.kv.put({k:'shift',v:shift})}
+async function logout(){
+  let n=await pending();if(n&&navigator.onLine){await syncQueue();n=await pending()}
+  if(n)return alert('لسه فيه '+n+' عملية ما اتبعتتش للسيرفر. لازم النت يرجع وتتبعت قبل الخروج، وإلا هتضيع.');
+  const f=(await failedList()).length;if(f&&!confirm('فيه '+f+' عملية فشلت لسه ما اتراجعتش. لو خرجت هتضيع. تخرج برضه؟'))return;
+  await sb.auth.signOut();await db.delete().catch(()=>{});location.reload();return;me=null;loginView()}
+async function loadShift(){const {data,error}=await sb.from('shifts').select('*').eq('user_id',me.id).is('ended_at',null).limit(1);if(error)return;
+  const sv=data&&data[0]||null,q=await db.queue.toArray();
+  if(q.some(x=>x.op==='close_shift'))shift=null;
+  else if(!sv&&shift&&shift.local&&q.some(x=>x.op==='start_shift'))return;
+  else shift=sv;
+  await db.kv.put({k:'shift',v:shift})}
 async function loadAux(){const a=await sb.from('customers').select('*').order('name');if(a.data){custs=a.data.filter(c=>c.active!==false);await db.kv.put({k:'custs',v:custs})}else custs=(await db.kv.get('custs'))?.v||[];const b=await sb.from('suppliers').select('*').order('name');if(b.data)sups=b.data;const c=await sb.from('branches').select('*').order('id');if(c.data)branches=c.data;const s=await sb.from('app_settings').select('*');if(s.data){settings={};s.data.forEach(r=>settings[r.k]=r.v)}}
-async function loadMeds(){const {data,error}=await sb.from('medicines').select('*').eq('branch_id',(me&&me.branch_id)||1).order('name');if(error||!data){meds=await db.meds.orderBy('id').toArray();return}meds=data;await db.meds.clear();await db.meds.bulkPut(data.map(x=>({...x})));if(me&&me.role==='owner'){const c=await sb.from('medicine_costs').select('*');(c.data||[]).forEach(r=>{const m=meds.find(x=>x.id===r.medicine_id);if(m){m.cost=r.cost;m.supplier_id=r.supplier_id}})}}
+async function loadMeds(){const {data,error}=await sb.from('medicines').select('*').eq('branch_id',(me&&me.branch_id)||1).order('name');if(error||!data){meds=await db.meds.orderBy('id').toArray();return}meds=data;if(me&&me.role==='owner'){const c=await sb.from('medicine_costs').select('*');(c.data||[]).forEach(r=>{const m=meds.find(x=>x.id===r.medicine_id);if(m){m.cost=r.cost;m.supplier_id=r.supplier_id}})}await applyPending();await saveMedsLocal()}
 function render(){
   hideSplash();
   if(LIC&&!LIC.ok)return actView();
@@ -327,10 +445,11 @@ function render(){
   const rest=tabs.filter(t=>!mainT.includes(t[0]));
   const btn=t=>{const [ic,...tx]=t[1].split(' ');return `<button class="${tab===t[0]?'on':''}" onclick="go('${t[0]}')"><span class="ic">${ic}</span><span>${tx.join(' ')}</span></button>`};
   app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · ${E(me.name)}${branches.length>1?' · '+E(brName(me.branch_id)):''}</b><span id="net" class="sm" style="color:#fff"></span><button class="b g" onclick="logout()">خروج</button></header>
-  <div id="ab"></div><main id="v"></main>
+  <div id="nb"></div><div id="ab"></div><main id="v"></main>
   <nav>${tabs.filter(t=>mainT.includes(t[0])).map(btn).join('')}${rest.length?`<button class="${rest.some(t=>t[0]===tab)?'on':''}" onclick="moreMenu()"><span class="ic">☰</span><span>المزيد</span></button>`:''}</nav>`;
   {const lb=licBar();if(lb){const a=$('#ab');if(a)a.innerHTML=lb}}
-  pending().then(n=>{const e=$('#net');if(e)e.textContent=(navigator.onLine?'':'📴 أوفلاين ')+(n?'· معلق '+n:'')});
+  updNet();
+  if(!navigator.onLine&&['ret','cus','buy','rep','aud','staff','cnt','chat','dv'].includes(tab)){$('#v').innerHTML='<div class="card">📴 الشاشة دي محتاجة إنترنت. شغّال من غير نت: البيع، الأدوية، الصلاحية، الشيفت.</div>';return}
   ({home:homeView,sell:sellView,meds:medsView,ret:retView,cus:cusView,buy:buyView,shift:shiftView,rep:repView,staff:staffView,cnt:cntView,aud:audView,chat:chatView,exp:expView,dv:()=>dvView()})[tab]();
   chatBadge();
   if(me.role==='owner'&&tab!=='rep')alertBar();
@@ -339,7 +458,7 @@ function go(t){const s=document.getElementById('sheet');if(s)s.remove();tab=t;re
 function moreMenu(){
   const mainT=['home','sell','meds',me.role==='owner'?'rep':'shift'];
   const d=document.createElement('div');d.id='sheet';d.onclick=e=>{if(e.target===d)d.remove()};
-  d.innerHTML='<div>'+window._tabs.filter(t=>!mainT.includes(t[0])).map(t=>{const [ic,...tx]=t[1].split(' ');return `<button onclick="go('${t[0]}')"><span class="ic">${ic}</span><span>${tx.join(' ')}</span></button>`}).join('')+`<button onclick="document.getElementById('sheet').remove();errLogView()"><span class="ic">🐞</span><span>سجل الأخطاء</span></button>`+(me.role==='owner'?`<button onclick="document.getElementById('sheet').remove();driveView()"><span class="ic">☁️</span><span>النسخ الاحتياطي</span></button><button onclick="document.getElementById('sheet').remove();linkView()"><span class="ic">🔧</span><span>بيانات الربط</span></button>`:'')+`<div class="sm" style="grid-column:1/-1;text-align:center;padding:6px">صيدليتي · إصدار ${APP_VERSION}<br><span id="bkl"></span></div></div>`;
+  d.innerHTML='<div>'+window._tabs.filter(t=>!mainT.includes(t[0])).map(t=>{const [ic,...tx]=t[1].split(' ');return `<button onclick="go('${t[0]}')"><span class="ic">${ic}</span><span>${tx.join(' ')}</span></button>`}).join('')+`<button onclick="document.getElementById('sheet').remove();errLogView()"><span class="ic">🐞</span><span>سجل الأخطاء</span></button>`+(me.role==='owner'?`<button onclick="document.getElementById('sheet').remove();driveView()"><span class="ic">☁️</span><span>النسخ الاحتياطي</span></button>`:'')+`<div class="sm" style="grid-column:1/-1;text-align:center;padding:6px">صيدليتي · إصدار ${APP_VERSION}<br><span id="bkl"></span></div></div>`;
   document.body.appendChild(d);bkStatus('#bkl');
 }
 async function chatBadge(){
@@ -397,6 +516,7 @@ function sellView(){
 }
 async function catSellNew(i){
   const d=(window._cr||[])[i];if(!d)return;
+  if(!navigator.onLine)return toast('إضافة دوا من الدليل محتاجة نت. سجله من تبويب الأدوية');
   if(!shift)return toast('ابدأ شيفت الأول');
   const nm=d.arabic||d.name;let pr=+d.price;
   if(!(pr>0)){pr=+prompt('سعر البيع لـ '+nm+':')||0;if(!(pr>0))return toast('اكتب سعر صحيح')}
@@ -411,21 +531,21 @@ async function catSellNew(i){
 }
 function sellEnter(){
   const q=(($('#q')||{}).value||'').trim();if(!q)return toast('اكتب اسم الدوا أو امسح الباركود');
-  const m=findByCode(q)||meds.filter(x=>x.name.toLowerCase().includes(q.toLowerCase())||(x.barcode||'').includes(q)).sort((a,b)=>(b.qty>0)-(a.qty>0))[0];
+  const m=findByCode(q)||meds.filter(x=>x.name.toLowerCase().includes(q.toLowerCase())||(x.barcode||'').includes(q)).sort((a,b)=>(hasStock(b)?1:0)-(hasStock(a)?1:0))[0];
   if(!m)return toast('مش لاقي الدوا في مخزنك. اختار من نتايج الدليل تحت');
-  if(m.qty<=0){toast('الدوا خلص');showAlt(m.id);return}
-  addCart(m.id);toast('اتضاف للفاتورة: '+m.name);
+  if(!hasStock(m)){toast('الدوا خلص');showAlt(m.id);return}
+  addCart(m.id,defU(m));toast('اتضاف للفاتورة: '+m.name);
 }
 function addByCode(code){
   const m=findByCode(code);
-  if(m){if(m.qty<=0){toast('الدوا خلص');showAlt(m.id)}else{addCart(m.id);toast('اتضاف للفاتورة: '+m.name)}}else if(window.catByCode&&$('#cres')){catByCode(code)}else{toast('الدوا مش مسجل: '+code);tab='meds';render();setTimeout(()=>{$('#bc').value=code;$('#nm').focus()},50)}
+  if(m){if(!hasStock(m)){toast('الدوا خلص');showAlt(m.id)}else{addCart(m.id,defU(m));toast('اتضاف للفاتورة: '+m.name)}}else if(window.catByCode&&$('#cres')){catByCode(code)}else{toast('الدوا مش مسجل: '+code);tab='meds';render();setTimeout(()=>{$('#bc').value=code;$('#nm').focus()},50)}
 }
 const priceTxt=m=>m.offer_price!=null&&effPrice(m)!==+m.price?`<s class="sm">${money(m.price)}</s> <b style="color:#b91c1c">${money(effPrice(m))}</b>`:`<b>${money(m.price)}</b>`;
 function search(){
   const q=$('#q').value.trim();if(!q){$('#res').innerHTML='';if(window.catSell)catSell('');return}
   if(window.catSell){window._cr.length=0;catSell(q)}
   $('#res').innerHTML=meds.filter(m=>m.name.toLowerCase().includes(q.toLowerCase())||(m.barcode||'').includes(q)||(m.active_ingredient||'').toLowerCase().includes(q.toLowerCase())).slice(0,8)
-   .map(m=>m.qty>0?`<div class="m" onclick="addCart(${m.id})"><span>${E(m.name)} <span class="sm">(${m.qty})</span></span><span>${priceTxt(m)} <button class="b g" style="padding:4px 8px;font-size:13px" onclick="event.stopPropagation();altOwn(${m.id})">🔁</button></span></div>`
+   .map(m=>hasStock(m)?(spbOf(m)>1?`<div class="m"><span>${E(m.name)} <span class="sm">(${stockTxt(m)})</span></span><span>${m.qty>0?`<button class="b" style="padding:4px 8px;font-size:13px" onclick="addCart(${m.id},'b')">علبة ${money(effPrice(m))}</button> `:''}<button class="b" style="padding:4px 8px;font-size:13px;background:#0369a1" onclick="addCart(${m.id},'s')">شريط ${money(stripPrice(m))}</button></span></div>`:`<div class="m" onclick="addCart(${m.id})"><span>${E(m.name)} <span class="sm">(${m.qty})</span></span><span>${priceTxt(m)} <button class="b g" style="padding:4px 8px;font-size:13px" onclick="event.stopPropagation();altOwn(${m.id})">🔁</button></span></div>`)
      :`<div class="m"><span>${E(m.name)} <span class="tag">خلص</span></span><span><button class="b g" onclick="showAlt(${m.id})">بدائل</button> <button class="b g" onclick="altOwn(${m.id})">🔁 كل البدائل</button></span></div>`).join('')||'<div class="sm">مفيش نتيجة</div>';
 }
 function showAlt(id){
@@ -434,20 +554,23 @@ function showAlt(id){
   $('#res').innerHTML=`<div class="sm">بدائل ${E(m.name)} (${E(m.active_ingredient||'مفيش مادة فعالة مسجلة')}):</div>`+
    (alts.map(x=>`<div class="m" onclick="addCart(${x.id})"><span>${E(x.name)} <span class="sm">(${x.qty})</span></span><span>${priceTxt(x)}</span></div>`).join('')||'<div class="sm">مفيش بديل متاح</div>');
 }
-function addCart(id){
-  const m=meds.find(x=>x.id===id);const c=cart.find(x=>x.id===id);
-  if((c?c.qty:0)+1>m.qty){toast('المخزون مش كفاية: '+m.name);return}
-  if(c)c.qty++;else cart.push({id,qty:1});
+function addCart(id,u){
+  u=u||'b';const m=meds.find(x=>x.id===id);let c=cart.find(x=>x.id===id&&x.u===u);
+  if(c)c.qty++;else{c={id,u,qty:1};cart.push(c)}
+  const bad=cartOk();if(bad){if(c.qty>1)c.qty--;else cart=cart.filter(x=>x!==c);toast('المخزون مش كفاية: '+bad);return}
   if($('#q')){$('#q').value='';$('#res').innerHTML=''}drawCart();
 }
-function chg(id,d){const c=cart.find(x=>x.id===id),m=meds.find(x=>x.id===id);c.qty+=d;if(c.qty>m.qty){c.qty=m.qty;toast('المخزون مش كفاية')}if(c.qty<=0)cart=cart.filter(x=>x.id!==id);drawCart()}
-function cartGross(){return cart.reduce((t,c)=>t+effPrice(meds.find(x=>x.id===c.id))*c.qty,0)}
+function chg(id,d,u){const c=cart.find(x=>x.id===id&&x.u===u);if(!c)return;c.qty+=d;if(c.qty>0&&cartOk()){c.qty-=d;toast('المخزون مش كفاية')}if(c.qty<=0)cart=cart.filter(x=>x!==c);drawCart()}
+function tog(id,u){const c=cart.find(x=>x.id===id&&x.u===u);if(!c)return;const nu=u==='s'?'b':'s';const o=cart.find(x=>x.id===id&&x.u===nu);
+  if(o){o.qty+=c.qty;cart=cart.filter(x=>x!==c)}else c.u=nu;
+  const bad=cartOk();if(bad){toast('المخزون مش كفاية: '+bad);if(o){o.qty-=c.qty;cart.push(c)}else c.u=u}drawCart()}
+function cartGross(){return cart.reduce((t,c)=>t+unitPrice(meds.find(x=>x.id===c.id),c.u)*c.qty,0)}
 function cartDisc(){const g=cartGross();return Math.min(g,Math.max(0,(+dAmt||0)+g*(+dPct||0)/100))}
 function dTot(){const e=$('#tt');if(e)e.textContent=money(cartGross()-cartDisc())}
 function drawCart(){
   const el=$('#cart');if(!el)return;
   el.innerHTML=cart.map(c=>{const m=meds.find(x=>x.id===c.id);
-   return `<div class="m"><span>${E(m.name)}<br><span class="sm">${money(effPrice(m))}</span></span><span class="row" style="flex:none"><button class="b g" onclick="chg(${c.id},-1)">−</button><b>${c.qty}</b><button class="b" onclick="chg(${c.id},1)">+</button></span></div>`}).join('')||'<div class="sm">الفاتورة فاضية</div>';
+   const sp=spbOf(m)>1;return `<div class="m"><span>${E(m.name)} ${sp?(c.u==='s'?'<span class="tag y">شريط</span>':'<span class="tag">علبة</span>'):''}<br><span class="sm">${money(unitPrice(m,c.u))}</span>${sp?` <a href="#" onclick="tog(${c.id},'${c.u}');return false">⇄ ${c.u==='s'?'علبة':'شريط'}</a>`:''}</span><span class="row" style="flex:none"><button class="b g" onclick="chg(${c.id},-1,'${c.u}')">−</button><b>${c.qty}</b><button class="b" onclick="chg(${c.id},1,'${c.u}')">+</button></span></div>`}).join('')||'<div class="sm">الفاتورة فاضية</div>';
   if(!cart.length){return}
   el.innerHTML+=(can('discount')?`<div class="row"><input type="number" step="0.01" placeholder="خصم جنيه" value="${dAmt||''}" oninput="dAmt=+this.value||0;dTot()"><input type="number" step="0.1" placeholder="خصم %" value="${dPct||''}" oninput="dPct=+this.value||0;dTot()"></div>`:'')+
    `<div class="m"><b>الإجمالي</b><span class="big" id="tt"></span></div>`+
@@ -458,18 +581,20 @@ function drawCart(){
   dTot();
 }
 async function checkout(){
+  if(!shift)return toast('ابدأ شيفت الأول');
+  const bad=cartOk();if(bad)return toast('المخزون مش كفاية: '+bad);
   const disc=Math.round(cartDisc()*100)/100;
-  const lines=cart.map(c=>{const m=meds.find(x=>x.id===c.id);return {name:m.name,qty:c.qty,price:effPrice(m)}});
-  const items=cart.map(c=>({id:c.id,qty:c.qty}));
+  const lines=cart.map(c=>{const m=meds.find(x=>x.id===c.id);return {name:m.name+(c.u==='s'?' (شريط)':''),qty:c.qty,price:unitPrice(m,c.u)}});
+  const items=cart.slice().sort((a,b)=>(a.u==='s')-(b.u==='s')).map(c=>({id:c.id,qty:c.qty,unit:c.u==='s'?'strip':'box'}));
   const cu=selCust?+selCust:null;const pd=cu?(+($('#pd')?.value)||0):null;
-  if(navigator.onLine){const {error}=await sb.rpc('make_sale',{p_items:items,p_customer:cu,p_paid:pd,p_discount:disc});
-    if(error&&!/fetch|network/i.test(error.message))return err(error);
-    if(error)await db.queue.add({items,cust:cu,paid:pd,disc,ts:Date.now()});}
-  else await db.queue.add({items,cust:cu,paid:pd,disc,ts:Date.now()});
-  for(const c of cart){const m=meds.find(x=>x.id===c.id);m.qty-=c.qty;await db.meds.put({...m,cost:undefined,supplier_id:undefined})}
-  cart=[];selCust='';dAmt=0;dPct=0;toast(navigator.onLine?'تم تسجيل البيع':'اتسجلت أوفلاين وهتتزامن');
+  const x=mk({op:'sale',items,cust:cu,paid:pd,disc,total:Math.round((cartGross()-disc)*100)/100,lines});
+  cart.forEach(c=>{const m=meds.find(z=>z.id===c.id);if(m)deductLocal(m,c.u,c.qty)});await saveMedsLocal();
+  const r=await submitOp(x);
+  if(r.s==='fail'){err({message:r.msg});render();return}
+  cart=[];selCust='';dAmt=0;dPct=0;
+  toast(r.s==='synced'?'تم تسجيل البيع':QMSG);
   askReceipt(lines,disc,(custs.find(c=>c.id===cu)||{}).phone);
-  if(navigator.onLine)await loadAux();render();
+  if(r.s==='synced')await loadAux();render();
 }
 // ---- meds ----
 function medsView(){
@@ -478,7 +603,7 @@ function medsView(){
   <button class="b w" onclick="startScan(c=>{$('#bc').value=c;fillFromCode(c)})">📷 سكان باركود</button>
   <input id="bc" placeholder="الباركود" onchange="fillFromCode(this.value)"><input id="nm" placeholder="اسم الدوا"><input id="ai" placeholder="المادة الفعالة (للبدائل)">
   <input id="pr" type="number" step="0.01" placeholder="سعر البيع">${ow?'<input id="co" type="number" step="0.01" placeholder="سعر الشراء (التكلفة، للمالك فقط)">':''}
-  <input id="qt" type="number" placeholder="الكمية (اللي هتتضاف)"><label class="sm">تاريخ الصلاحية</label><input id="ex" type="date">
+  <input id="qt" type="number" placeholder="الكمية بالعلب (اللي هتتضاف)"><input id="spb" type="number" min="1" max="200" placeholder="عدد الشرايط في العلبة (فاضي = بتتباع علب بس)"><input id="sp" type="number" step="0.01" placeholder="سعر الشريط (اختياري: لو فاضي = سعر العلبة ÷ العدد)"><label class="sm">تاريخ الصلاحية</label><input id="ex" type="date">
   ${ow?`<div class="row"><input id="op" type="number" step="0.01" placeholder="سعر العرض (اختياري)"><div><label class="sm">العرض لحد</label><input id="ou" type="date"></div></div>
   <select id="su"><option value="">المورد (اختياري)</option>${sups.map(s=>`<option value="${s.id}">${E(s.name)}</option>`).join('')}</select>`:''}
   <button class="b w" onclick="saveMed()">حفظ</button></div>
@@ -486,23 +611,32 @@ function medsView(){
   listMeds();
 }
 async function dvFill(c){if(!window.drugByBarcode||!navigator.onLine||!c)return;const d=await window.drugByBarcode(c);if(!d||!$('#nm')||$('#nm').value)return;const r=d.result||d.drug||d;const nm=r.arabic||r.name;if(!nm)return;$('#nm').value=nm;if(r.active&&$('#ai')&&!$('#ai').value)$('#ai').value=r.active;if(r.price&&$('#pr')&&!$('#pr').value)$('#pr').value=r.price;toast('اتملت من دليل الأدوية، راجع السعر')}
-function fillFromCode(c){const m=findByCode(c);if(!m)dvFill(c);if(m){$('#nm').value=m.name;$('#pr').value=m.price;$('#ex').value=m.expiry||'';$('#ai').value=m.active_ingredient||'';if($('#co'))$('#co').value=m.cost||'';if($('#su'))$('#su').value=m.supplier_id||'';if($('#op'))$('#op').value=m.offer_price||'';if($('#ou'))$('#ou').value=m.offer_until||'';toast('دوا موجود: هتزود الكمية')}}
+function fillFromCode(c){const m=findByCode(c);if(!m)dvFill(c);if(m){$('#nm').value=m.name;$('#pr').value=m.price;$('#ex').value=m.expiry||'';$('#ai').value=m.active_ingredient||'';if($('#spb'))$('#spb').value=spbOf(m)>1?spbOf(m):'';if($('#sp'))$('#sp').value=m.strip_price!=null?m.strip_price:'';if($('#co'))$('#co').value=m.cost||'';if($('#su'))$('#su').value=m.supplier_id||'';if($('#op'))$('#op').value=m.offer_price||'';if($('#ou'))$('#ou').value=m.offer_until||'';toast('دوا موجود: هتزود الكمية')}}
 async function saveMed(){
   const ow=me.role==='owner';
   const bc=normCode($('#bc').value)||null,nm=$('#nm').value.trim(),pr=+$('#pr').value,qt=parseInt($('#qt').value||'0'),ex=$('#ex').value||null;
   const ai=$('#ai').value.trim()||null,co=$('#co')?+$('#co').value||0:null,su=$('#su')?.value?+$('#su').value:null;
   const op=$('#op')&&$('#op').value!==''?+$('#op').value:null,ou=$('#ou')?.value||null;
+  const spb=Math.max(1,parseInt($('#spb')?.value||'1')||1),sp=($('#sp')?.value||'')!==''?+$('#sp').value:null;
   if(!nm)return toast('اكتب الاسم');
-  const old=bc&&findByCode(bc);
+  if(spb>200)return toast('عدد الشرايط كبير قوي، راجعه');
+  if(sp!==null&&!(sp>0))return toast('سعر الشريط لازم يبقى أكبر من صفر');
+  const old=bc&&findByCode(bc);let x;
   if(old){
-    if(qt>0){const {error}=await sb.rpc('add_stock',{p_id:old.id,p_qty:qt,p_expiry:ex});if(error)return err(error)}
-    if(can('edit_price')){const r=await sb.rpc('update_medicine',{p_id:old.id,p_name:nm,p_price:pr,p_expiry:ex,p_ai:ai,p_offer_price:op,p_offer_until:ou});if(r.error)return err(r.error)}
-    else if(+old.price!==pr)toast('تعديل السعر محتاج صلاحية من المالك');
-    if(ow){const r=await sb.from('medicine_costs').upsert({medicine_id:old.id,cost:co||0,supplier_id:su});if(r.error)return err(r.error)}
-  }else{const row={barcode:bc,name:nm,price:pr,qty:qt,expiry:ex,active_ingredient:ai};if(ow){row.offer_price=op;row.offer_until=ou}
-    const {data:nw,error}=await sb.from('medicines').insert(row).select('id').single();if(error)return err(error);
-    if(co!==null){const r=await sb.from('medicine_costs').upsert({medicine_id:nw.id,cost:co,supplier_id:su});if(r.error)return err(r.error)}}
-  toast('تم الحفظ');await loadMeds();medsView();
+    const canP=can('edit_price');
+    const spN=spb>1?sp:null,unitsChanged=spbOf(old)!==spb||((old.strip_price==null?null:+old.strip_price)!==spN);
+    if(!canP&&+old.price!==pr)toast('تعديل السعر محتاج صلاحية من المالك');
+    if(!canP&&unitsChanged)toast('تعديل الشرايط محتاج صلاحية من المالك');
+    x=mk({op:'med',mode:'upd',id:old.id,qt:qt>0?qt:0,ex,upd:canP,nm,pr,ai,offp:op,offu:ou,units:canP&&unitsChanged,spb,sp:spN,co:ow?(co||0):null,su});
+    if(!x.qt&&!x.upd&&!x.units&&x.co==null)return toast('مفيش حاجة اتغيرت');
+  }else{
+    const row={barcode:bc,name:nm,price:pr,qty:qt,expiry:ex,active_ingredient:ai,strips_per_box:spb,strip_price:spb>1?sp:null};if(ow){row.offer_price=op;row.offer_until=ou}
+    x=mk({op:'med',mode:'new',temp:-Date.now(),row,co,su});
+  }
+  localApply(x,{});await saveMedsLocal();
+  const r=await submitOp(x);
+  if(r.s==='fail'){err({message:r.msg});await loadMeds();return medsView()}
+  toast(r.s==='synced'?'تم الحفظ':QMSG);await loadMeds();medsView();
 }
 function expTag(d){if(!d)return'';const days=Math.floor((new Date(d)-new Date())/864e5);
   return days<0?'<span class="tag">منتهي</span>':days<=60?`<span class="tag y">باقي ${days} يوم</span>`:''}
@@ -513,7 +647,7 @@ function listMeds(more){
   $('#ml').innerHTML=shown.map(m=>{const qc=m.qty<=0?'r':m.qty<=5?'y':'g';
    return `<div class="item"><div class="it"><b>${E(m.name)}</b><span>${priceTxt(m)}</span></div>
    <div class="chips">${expTag(m.expiry)}${effPrice(m)!==+m.price?'<span class="tag y">عرض</span>':''}${m.active_ingredient?`<span class="chip">${E(m.active_ingredient)}</span>`:''}</div>
-   <div class="ib"><span class="qb ${qc}">الكمية ${m.qty}</span><span class="sm" dir="ltr">${E(m.barcode||'')}</span><span class="acts"><a href="#" onclick="movLog(${m.id});return false">📜</a>${me.role==='owner'?`<a href="#" onclick="delMed(${m.id});return false">🗑</a>`:''}</span></div></div>`}).join('')
+   <div class="ib"><span class="qb ${qc}">الكمية ${stockTxt(m)}</span><span class="sm" dir="ltr">${E(m.barcode||'')}</span><span class="acts"><a href="#" onclick="movLog(${m.id});return false">📜</a>${me.role==='owner'?`<a href="#" onclick="delMed(${m.id});return false">🗑</a>`:''}</span></div></div>`}).join('')
    +(all.length>shown.length?`<button class="b g w" onclick="listMeds(true)">عرض المزيد (${all.length-shown.length})</button>`:'')||'<div class="sm">مفيش أدوية</div>';
 }
 async function movLog(id){
@@ -600,15 +734,19 @@ async function homeView(){
   const ow=me.role==='owner';
   const a=new Date();a.setHours(0,0,0,0);const b=new Date(a);b.setDate(b.getDate()+1);
   $('#v').innerHTML='<div class="sm">بيحمّل…</div>';
-  await Promise.all([loadAux(),loadRem()]);
-  const [sl,pf]=await Promise.all([sb.from('sales').select('total').gte('created_at',a.toISOString()).lt('created_at',b.toISOString()),ow?sb.rpc('profit_between',{p_from:a.toISOString(),p_to:b.toISOString(),p_branch:null}):Promise.resolve({})]);
+  const on=navigator.onLine;
+  if(on)await Promise.all([loadAux(),loadRem()]);
+  const [sl,pf]=on?await Promise.all([sb.from('sales').select('total').gte('created_at',a.toISOString()).lt('created_at',b.toISOString()),ow?sb.rpc('profit_between',{p_from:a.toISOString(),p_to:b.toISOString(),p_branch:null}):Promise.resolve({})]):[{error:{}},{error:{}}];
   if(!$('#v'))return;
-  const tot=(sl.data||[]).reduce((s,x)=>s+ +x.total,0),n=(sl.data||[]).length;
+  let tot=0,n=0,approx=false;
+  if(!sl.error&&sl.data){tot=sl.data.reduce((s,x)=>s+ +x.total,0);n=sl.data.length;db.kv.put({k:'homeStats',v:{day:a.toDateString(),tot,n}})}
+  else{const c=(await db.kv.get('homeStats'))?.v;if(c&&c.day===a.toDateString()){tot=c.tot;n=c.n}approx=true}
+  {const q=(await db.queue.toArray()).filter(x=>(x.op||'sale')==='sale'&&x.ts>=a.getTime());tot+=q.reduce((s,x)=>s+(+x.total||0),0);n+=q.length;if(q.length)approx=true}
   const owed=custs.filter(c=>c.balance>0).reduce((s,c)=>s+ +c.balance,0);
   const exp=meds.filter(m=>m.qty>0&&m.expiry&&Math.floor((new Date(m.expiry)-new Date())/864e5)<=30).length,low=meds.filter(m=>m.qty<=5).length;
   const due=rems.filter(r=>remDue(r)<=0);
   const T=(l,v,c)=>`<div><span class="sm">${l}</span><b${c?` style="color:${c}"`:''}>${v}</b></div>`;
-  $('#v').innerHTML=`<div class="stat">${T('مبيعات اليوم',money(tot))}${T('عدد البيعات',n)}</div>`+
+  $('#v').innerHTML=(approx?'<div class="sm" style="color:#b45309">الأرقام تقريبية (آخر أرقام معروفة + اللي على الجهاز).</div>':'')+`<div class="stat">${T('مبيعات اليوم',money(tot))}${T('عدد البيعات',n)}</div>`+
    (ow?`<div class="stat">${T('ربح اليوم',pf.error?'-':money(pf.data),'#166534')}${T('إجمالي الأجل',money(owed),'#b91c1c')}</div>`:'')+
    `<div class="stat"><div onclick="go('exp')">${'<span class="sm">صلاحية قربت</span>'}<b style="color:${exp?'#b45309':'#166534'}">${exp}</b></div><div onclick="go('${ow?'buy':'sell'}')"><span class="sm">نواقص</span><b style="color:${low?'#b45309':'#166534'}">${low}</b></div></div>`+
    `<div class="card"><b>🔔 زبائن ميعاد دواهم (${due.length})</b>`+(due.map(r=>{const c=custs.find(x=>x.id===r.customer_id);if(!c)return'';return `<div class="m"><span>${E(c.name)}<br><span class="sm">${E(r.med_name)} · متأخر ${-remDue(r)} يوم</span></span>${c.phone?`<a class="b" style="text-decoration:none;font-size:14px" target="_blank" href="https://wa.me/${waPhone(c.phone)}?text=${encodeURIComponent('السلام عليكم يا '+c.name+'، ميعاد دواك ('+r.med_name+') قرب، الدوا متوفر عندنا.')}">📲</a>`:''}</div>`}).join('')||'<div class="sm">مفيش حد ميعاده</div>')+`</div>`+
@@ -666,24 +804,39 @@ async function savePurchase(){
 // ---- shift ----
 async function shiftView(){
   if(!shift){$('#v').innerHTML=`<div class="card">مفيش شيفت مفتوح.<input id="oc" type="number" step="0.01" placeholder="الكاش اللي في الدرج الآن"><button class="b w" onclick="startShift()">▶️ ابدأ الشيفت</button></div>`;return}
-  const [{data},{data:ex},{data:exp}]=await Promise.all([sb.from('sales').select('total,paid').eq('shift_id',shift.id),sb.from('expenses').select('*').eq('shift_id',shift.id).order('created_at'),sb.rpc('shift_expected',{p_shift:shift.id})]);
-  const t=(data||[]).reduce((a,x)=>a+ +x.total,0);
+  const st=await shiftStats();if(!$('#v'))return;
   $('#v').innerHTML=`<div class="card"><div class="sm">بدأ ${new Date(shift.started_at).toLocaleString('ar-EG')} · كاش أول ${money(shift.opening_cash)}</div>
-  <div>عدد البيعات: <b>${(data||[]).length}</b></div><div>إجمالي المبيعات: <span class="big">${money(t)}</span></div>
-  <div>الكاش المتوقع في الدرج: <b>${money(exp)}</b></div></div>
-  <div class="card"><b>المنصرف</b>${(ex||[]).map(x=>`<div class="m"><span>${E(x.note||'')}</span><b>${money(x.amount)}</b></div>`).join('')}
+  ${st.approx?`<div class="sm" style="color:#b45309">الأرقام تقريبية: آخر أرقام معروفة من السيرفر + ${st.pend} عملية على الجهاز لسه معلّقة.</div>`:''}
+  <div>عدد البيعات: <b>${st.n}</b></div><div>إجمالي المبيعات: <span class="big">${money(st.total)}</span></div>
+  <div>الكاش المتوقع في الدرج: <b>${money(st.expected)}</b></div></div>
+  <div class="card"><b>المنصرف</b>${st.exp.map(x=>`<div class="m"><span>${E(x.note||'')}${x.local?' <span class="tag y">معلّق</span>':''}</span><b>${money(x.amount)}</b></div>`).join('')}
    <input id="ea" type="number" step="0.01" placeholder="المبلغ"><input id="en" placeholder="البيان"><button class="b w" onclick="addExp()">إضافة منصرف</button></div>
   <div class="card"><input id="cc" type="number" step="0.01" placeholder="الكاش الفعلي اللي في الدرج عند القفل"><button class="b r w" onclick="endShift()">⏹ قفل الشيفت</button></div>`;
 }
-async function addExp(){const a=+$('#ea').value;if(!(a>0))return toast('اكتب المبلغ');const {error}=await sb.rpc('add_expense',{p_amount:a,p_note:$('#en').value.trim()});if(error)return err(error);shiftView()}
-async function startShift(){const {error}=await sb.rpc('start_shift',{p_opening:+($('#oc')?.value)||0});if(error)return err(error);await loadShift();shiftView()}
+async function addExp(){const a=+$('#ea').value;if(!(a>0))return toast('اكتب المبلغ');
+  const r=await submitOp(mk({op:'expense',amount:a,note:$('#en').value.trim()}));
+  if(r.s==='fail')return err({message:r.msg});toast(r.s==='synced'?'اتسجل المنصرف':QMSG);shiftView()}
+async function startShift(){
+  if(shift)return;const opening=+($('#oc')?.value)||0;
+  shift={id:'L'+Date.now(),user_id:me.id,started_at:new Date().toISOString(),opening_cash:opening,ended_at:null,local:true};await db.kv.put({k:'shift',v:shift});
+  const r=await submitOp(mk({op:'start_shift',opening}));
+  if(r.s==='fail'){shift=null;await db.kv.put({k:'shift',v:null});return err({message:r.msg})}
+  if(r.s==='queued')toast('⏳ الشيفت اتفتح على الجهاز بس (معلّق). هيتسجل على السيرفر لما النت يرجع');
+  else await loadShift();
+  shiftView()}
 async function endShift(){
   const cc=$('#cc').value;if(cc==='')return toast('اكتب الكاش الفعلي اللي في الدرج');
-  if(!confirm('تقفل الشيفت؟'))return;const {data,error}=await sb.rpc('close_shift',{p_cash:+cc});if(error)return err(error);
+  if(!confirm('تقفل الشيفت؟'))return;
+  const st=await shiftStats();
+  const r=await submitOp(mk({op:'close_shift',cash:+cc}));
+  if(r.s==='fail')return err({message:r.msg});
   shift=null;cart=[];await db.kv.put({k:'shift',v:null});
-  const d=+data.diff;const dtxt=d===0?'مظبوط ✅':d<0?'عجز: '+money(-d):'زيادة: '+money(d);
-  const sum=`ملخص شيفت ${me.name}\nعدد البيعات: ${data.sales_count}\nإجمالي المبيعات: ${money(data.total)}\nالكاش المتوقع: ${money(data.expected_cash)}\nالكاش الفعلي: ${money(data.counted_cash)}\n${dtxt}`;
-  alert('تم قفل الشيفت\n'+sum);
+  let sum;
+  if(r.s==='synced'&&r.data){const data=r.data,d=+data.diff;const dtxt=d===0?'مظبوط ✅':d<0?'عجز: '+money(-d):'زيادة: '+money(d);
+    sum=`ملخص شيفت ${me.name}\nعدد البيعات: ${data.sales_count}\nإجمالي المبيعات: ${money(data.total)}\nالكاش المتوقع: ${money(data.expected_cash)}\nالكاش الفعلي: ${money(data.counted_cash)}\n${dtxt}`;alert('تم قفل الشيفت\n'+sum)}
+  else{const d=+cc-st.expected;const dtxt=Math.abs(d)<0.005?'مظبوط ✅':d<0?'عجز: '+money(-d):'زيادة: '+money(d);
+    sum=`ملخص شيفت ${me.name} (تقريبي)\nعدد البيعات: ${st.n}\nإجمالي المبيعات: ${money(st.total)}\nالكاش المتوقع: ${money(st.expected)}\nالكاش الفعلي: ${money(+cc)}\n${dtxt}`;
+    alert('⏳ قفل الشيفت اتحفظ على الجهاز بس، لسه ما اتسجلش على السيرفر. هيتسجل لما النت يرجع، وهتتحسب الأرقام النهائية وقتها.\n'+sum)}
   if(settings.owner_wa&&confirm('تبعت الملخص ده للمالك على واتساب؟'))location.href='https://wa.me/'+waPhone(settings.owner_wa)+'?text='+encodeURIComponent(sum);
   shiftView()}
 // ---- report ----
@@ -1000,7 +1153,7 @@ function drivePaint(){
   const w=$('#gwrap');if(!w)return;
   const cid=gCid(),on=gReady(),acct=gAcct();
   let h='';
-  if(!cid)h+='<div class="sm" style="color:#b45309">مفيش Google Client ID لسه. المالك يضيفه من المزيد &gt; بيانات الربط.</div>';
+  if(!cid)h+='<div class="sm" style="color:#b45309">مفيش Google Client ID لسه. النسخ على جوجل مش متاح دلوقتي، كلم المورد.</div>';
   else if(inWebView())h+='<div class="sm" style="color:#b45309">جوجل بترفض تسجيل الدخول من جوه تطبيق الأندرويد. افتح التطبيق من كروم (نفس الرابط) للنسخ الاحتياطي بجوجل، أو استخدم سكربت جوجل درايف.</div>';
   if(!on){
     h+='<div class="sm">آخر نسخة: <b>'+agoT(gLast())+'</b></div>'
@@ -1050,12 +1203,6 @@ async function gRestore(id){
 }
 function setGAuto(v){localStorage.setItem('sd_g_auto',v?'1':'0');toast(v?'النسخ التلقائي شغال':'النسخ التلقائي وقف')}
 function gDisconnect(){gTok=null;gExp=0;localStorage.removeItem('sd_g_acct');drivePaint();toast('اتفصل')}
-async function saveGcid(){
-  const v=$('#gcid').value.trim();
-  const {error}=await sb.rpc('set_setting',{p_k:'google_client_id',p_v:v});
-  if(error)return err(error);
-  settings.google_client_id=v;toast('اتحفظ');drivePaint();
-}
 async function gTick(){
   if(!me||me.role!=='owner'||!gAuto()||gWorking||!navigator.onLine)return;
   if(!isDirty())return;
