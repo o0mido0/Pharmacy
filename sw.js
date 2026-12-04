@@ -1,4 +1,4 @@
-const C='sidalaty-v11';
+const C='sidalaty-v12';
 const PRE=['./','index.html','chat.html','manifest.webmanifest','icon-192.png','icon-512.png','apple-touch-icon.png'];
 self.addEventListener('install',e=>{
   self.skipWaiting();

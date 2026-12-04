@@ -87,7 +87,7 @@ setTimeout(hideSplash,12000);
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
 <script>
-const APP_VERSION='2026.12.04.3';
+const APP_VERSION='2026.12.04.5';
 function logErr(m){try{const a=JSON.parse(localStorage.getItem('sd_errlog')||'[]');a.push({t:new Date().toISOString(),m:String(m).slice(0,300)});localStorage.setItem('sd_errlog',JSON.stringify(a.slice(-20)))}catch(e){}}
 addEventListener('error',e=>logErr((e.message||'error')+(e.lineno?' @'+e.lineno:'')));
 addEventListener('unhandledrejection',e=>logErr('rej '+((e.reason&&e.reason.message)||e.reason)));
@@ -129,59 +129,115 @@ const app=document.createElement('div');document.body.appendChild(app);
 const ft=document.createElement('div');ft.innerHTML='<footer style="text-align:center;padding:18px 10px 90px;font-size:13px;color:#64748b">حقوق محفوظة لـ محمد يحي 01016103131</footer>';document.body.appendChild(ft);
 const msg=document.createElement('div');msg.id='msg';document.body.appendChild(msg);
 
-// ---- activation + setup ----
-function b64uToBytes(s){s=String(s).replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const b=atob(s);return Uint8Array.from(b,c=>c.charCodeAt(0))}
+// ---- trial + activation (serial/code, offline) ----
 function projRef(url){try{return new URL(url).hostname.split('.')[0]}catch(e){return ''}}
 function jwtRole(k){try{const p=k.split('.')[1];return JSON.parse(atob(p.replace(/-/g,'+').replace(/_/g,'/'))).role}catch(e){return ''}}
-function jwtRef(k){try{const p=k.split('.')[1];return JSON.parse(atob(p.replace(/-/g,'+').replace(/_/g,'/'))).ref||''}catch(e){return ''}}
-function cleanCode(c){return String(c||'').replace(/\s+/g,'')}
-function codeUrl(d){if(!d)return '';if(d.u)return String(d.u).replace(/\/+$/,'');return d.p?'https://'+d.p+'.supabase.co':''}
-async function verifyCode(code,url,lic){
-  if(!(window.crypto&&crypto.subtle))return {ok:false,why:'المتصفح مش بيدعم التحقق من الكود (لازم الموقع يفتح بـ https)'};
-  try{
-    const [p,s]=cleanCode(code).split('.');if(!p||!s)return {ok:false,why:'شكل الكود غلط'};
-    const pb=b64uToBytes(p);
-    const key=await crypto.subtle.importKey('jwk',lic.pub,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
-    if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,b64uToBytes(s),pb))return {ok:false,why:'الكود مش صحيح'};
-    const d=JSON.parse(new TextDecoder().decode(pb));
-    const typed=String(url||'').trim().replace(/\/+$/,'');
-    const check=typed||codeUrl(d);
-    if(!check)return {ok:false,why:'الكود مش فيه رابط المشروع، اكتب الرابط في الإدخال اليدوي'};
-    if(d.p!==projRef(check))return {ok:false,why:'الكود ده مش متسجل لمشروع Supabase ده'};
-    if(d.e&&d.e<new Date().toLocaleDateString('en-CA'))return {ok:false,why:'الكود انتهى في '+d.e};
-    if((lic.revoked||[]).includes(d.i))return {ok:false,why:'الكود ده اتلغى'};
-    const k=(d.k||'').trim();
-    if(k&&jwtRole(k)==='service_role')return {ok:false,why:'الكود فيه مفتاح service_role السري. مش مسموح.'};
-    const kr=k?jwtRef(k):'';if(kr&&kr!==d.p)return {ok:false,why:'مفتاح المشروع اللي في الكود مش بتاع نفس المشروع'};
-    return {ok:true,d,url:check,key:k};
-  }catch(e){return {ok:false,why:'شكل الكود غلط'}}
+const B32='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',EPOCH=Date.UTC(2026,0,1),LIFETIME=65535,TRIAL_DAYS=7;
+function b32enc(bytes){let bits=0,v=0,o='';for(const b of bytes){v=(v<<8)|b;bits+=8;while(bits>=5){o+=B32[(v>>>(bits-5))&31];bits-=5}v&=(1<<bits)-1}if(bits)o+=B32[(v<<(5-bits))&31];return o}
+function b32dec(s,n){let bits=0,v=0;const o=[];for(const ch of s){const i=B32.indexOf(ch);if(i<0)return null;v=(v<<5)|i;bits+=5;if(bits>=8){o.push((v>>>(bits-8))&255);bits-=8}v&=(1<<bits)-1}return o.slice(0,n)}
+function dayNum(ms){return Math.floor((ms-EPOCH)/864e5)}
+function dayDate(n){return new Date(EPOCH+n*864e5).toLocaleDateString('en-CA',{timeZone:'UTC'})}
+function nowMs(){let m=+localStorage.getItem('sd_maxseen')||0;const n=Date.now();if(n>m){m=n;try{localStorage.setItem('sd_maxseen',String(m))}catch(e){}}return m}
+async function serialOf(url){
+  const h=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('sidalaty|'+projRef(url))));
+  const s=b32enc(h.slice(0,5));return s.slice(0,4)+'-'+s.slice(4,8);
+}
+async function macOf(secret,serial,exp){
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(serial.replace(/-/g,'')+'|'+exp))).slice(0,6);
+}
+async function checkCode(code,serial,secret){
+  const raw=String(code||'').toUpperCase().replace(/[^A-Z2-9]/g,'');
+  if(raw.length!==13)return {ok:false,why:'الكود لازم يبقى ١٣ حرف ورقم'};
+  const b=b32dec(raw,8);if(!b||b.length<8)return {ok:false,why:'الكود فيه حرف غلط'};
+  const exp=(b[0]<<8)|b[1];const m=await macOf(secret,serial,exp);
+  for(let i=0;i<6;i++)if(m[i]!==b[2+i])return {ok:false,why:'الكود غلط أو مش بتاع الرقم التسلسلي ده'};
+  return {ok:true,exp};
 }
 async function getLicense(){
   try{
     const r=await fetch('license.json?t='+Date.now(),{cache:'no-store'});
-    if(r.ok){const j=await r.json();if(j&&j.pub){localStorage.setItem('sd_lic',JSON.stringify({j,at:Date.now()}));return {lic:j}}}
-    else if(r.status===404)return {missing:true};
+    if(r.ok){const j=await r.json();if(j&&j.s){localStorage.setItem('sd_lic2',JSON.stringify(j));return {lic:j}}}
+    else if(r.status===404){const c=JSON.parse(localStorage.getItem('sd_lic2')||'null');if(c&&c.s)return {lic:c,offline:true};return {missing:true}}
   }catch(e){}
-  try{const c=JSON.parse(localStorage.getItem('sd_lic')||'null');if(c&&Date.now()-c.at<30*864e5)return {lic:c.j,offline:true}}catch(e){}
+  try{const c=JSON.parse(localStorage.getItem('sd_lic2')||'null');if(c&&c.s)return {lic:c,offline:true}}catch(e){}
   return {fail:true}
 }
-let _licAt=0;
-async function licenseState(force){
-  if(!force&&Date.now()-_licAt<6e5)return {ok:true};
-  const g=await getLicense();
-  if(g.missing)return {ok:false,why:'ملف license.json مش موجود جنب التطبيق. كلم المورد.'};
-  if(g.fail)return {ok:false,why:'محتاج إنترنت للتأكد من التفعيل'};
-  const v=await verifyCode(CFG.code,CFG.url,g.lic);
-  if(v.ok)_licAt=Date.now();
-  return v;
+let LIC=null,SERIAL='';
+function localSettings(){try{return JSON.parse(localStorage.getItem('sd_set')||'{}')}catch(e){return {}}}
+async function computeLic(){
+  const st=Object.keys(settings||{}).length?settings:localSettings();
+  if(Object.keys(settings||{}).length)try{localStorage.setItem('sd_set',JSON.stringify(settings))}catch(e){}
+  SERIAL=await serialOf(CFG.url);
+  const today=dayNum(nowMs());
+  // old-style activation (before this version): keep working
+  if(CFG.i&&CFG.code&&!st.trial_start&&!st.license_code){
+    const g=await getLicense().catch(()=>({}));
+    return LIC={ok:true,mode:'legacy'}}
+  if(st.license_code){
+    const g=await getLicense();
+    if(g.lic){
+      const v=await checkCode(st.license_code,SERIAL,g.lic.s);
+      if(v.ok){localStorage.setItem('sd_licok',JSON.stringify({exp:v.exp,code:st.license_code}));
+        if(v.exp===LIFETIME)return LIC={ok:true,mode:'paid',life:true};
+        if(today<=v.exp)return LIC={ok:true,mode:'paid',days:v.exp-today,exp:dayDate(v.exp)};
+        LIC={ok:false,mode:'expired',why:'التفعيل انتهى في '+dayDate(v.exp)}}
+    }else{
+      try{const c=JSON.parse(localStorage.getItem('sd_licok')||'null');
+        if(c&&c.code===st.license_code){if(c.exp===LIFETIME)return LIC={ok:true,mode:'paid',life:true};if(today<=c.exp)return LIC={ok:true,mode:'paid',days:c.exp-today,exp:dayDate(c.exp)}}}catch(e){}
+    }
+  }
+  // trial
+  let ts=st.trial_start?dayNum(Date.parse(st.trial_start)):null;
+  let lt=localStorage.getItem('sd_trial_local');
+  if(!lt){lt=new Date(nowMs()).toISOString().slice(0,10);localStorage.setItem('sd_trial_local',lt)}
+  const lts=dayNum(Date.parse(lt));
+  const start=ts==null?lts:Math.min(ts,lts);
+  const left=TRIAL_DAYS-(today-start);
+  if(left>0)return LIC={ok:true,mode:'trial',days:left};
+  return LIC={ok:false,mode:'expired',why:(LIC&&LIC.why)||'انتهت التجربة المجانية (٧ أيام)'};
 }
-async function testConn(url,key,code){
-  const L=[];url=(url||'').trim().replace(/\/+$/,'');key=(key||'').trim();code=cleanCode(code);
+async function ensureTrialStart(){
+  if(!me||me.role!=='owner'||!sb||!navigator.onLine)return;
+  if(settings&&settings.trial_start)return;
+  const d=localStorage.getItem('sd_trial_local')||new Date(nowMs()).toISOString().slice(0,10);
+  const {error}=await sb.rpc('set_setting',{p_k:'trial_start',p_v:d});if(!error)settings.trial_start=d;
+}
+function actView(){
+  hideSplash();
+  const own=me&&me.role==='owner';
+  app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · التفعيل</b><button class="b g" onclick="logout()">خروج</button></header><main><div class="card"><h3>محتاج تفعيل</h3>
+  <div class="card" style="background:#fee2e2;color:#991b1b">${E((LIC&&LIC.why)||'التطبيق محتاج تفعيل')}</div>
+  <div class="sm">الرقم التسلسلي للصيدلية (ابعته للمورد):</div>
+  <div class="big" dir="ltr" style="text-align:center;letter-spacing:3px;margin:8px 0">${E(SERIAL)}</div>
+  <button class="b g w" onclick="cpy('${E(SERIAL)}')">📋 نسخ الرقم</button>
+  ${own?`<div class="sm" style="margin-top:12px">كود التفعيل اللي المورد هيبعتهولك:</div><input id="lc" dir="ltr" placeholder="XXXX-XXXX-XXXXX" autocapitalize="characters" autocomplete="off" spellcheck="false" style="text-align:center;letter-spacing:2px"><button class="b w" onclick="doActivateCode()">✅ تفعيل</button><div id="lres" class="sm"></div>`:'<div class="sm" style="margin-top:12px">كلم صاحب الصيدلية عشان يفعّل التطبيق.</div>'}
+  </div></main>`;
+}
+async function doActivateCode(){
+  const code=$('#lc').value,r=$('#lres');r.textContent='بيتحقق…';
+  const g=await getLicense();
+  if(g.missing||g.fail||!g.lic)return r.innerHTML='<span style="color:#b91c1c">❌ ملف license.json مش موجود أو مفيش نت. كلم المورد.</span>';
+  const v=await checkCode(code,SERIAL,g.lic.s);
+  if(!v.ok)return r.innerHTML='<span style="color:#b91c1c">❌ '+E(v.why)+'</span>';
+  const today=dayNum(nowMs());
+  if(v.exp!==LIFETIME&&v.exp<today)return r.innerHTML='<span style="color:#b91c1c">❌ الكود ده منتهي ('+dayDate(v.exp)+')</span>';
+  const nice=String(code).toUpperCase().replace(/[^A-Z2-9]/g,'');
+  const {error}=await sb.rpc('set_setting',{p_k:'license_code',p_v:nice});
+  if(error)return r.innerHTML='<span style="color:#b91c1c">❌ '+E(error.message)+'</span>';
+  settings.license_code=nice;await computeLic();
+  toast(v.exp===LIFETIME?'اتفعّل مدى الحياة':'اتفعّل لحد '+dayDate(v.exp));render();
+}
+function licBar(){
+  if(!LIC||!LIC.ok||LIC.mode==='legacy'||LIC.mode==='paid'&&(LIC.life||LIC.days>14))return '';
+  const t=LIC.mode==='trial'?'تجربة مجانية: باقي '+LIC.days+' يوم':'التفعيل هيخلص بعد '+LIC.days+' يوم';
+  return `<div class="card" style="background:#fef3c7;color:#92400e;margin:0 0 8px;padding:8px 12px">${t} · الرقم التسلسلي <b dir="ltr">${E(SERIAL)}</b>${me.role==='owner'?` · <a href="#" onclick="actView();return false">تفعيل</a>`:''}</div>`;
+}
+async function testConn(url,key){
+  const L=[];url=(url||'').trim().replace(/\/+$/,'');key=(key||'').trim();
   if(!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(url)){L.push(['bad','الرابط لازم يبقى بالشكل https://xxxx.supabase.co (من Project Settings > API)']);return L}
   if(key.length<20){L.push(['bad','المفتاح ناقص أو فاضي']);return L}
   if(jwtRole(key)==='service_role'){L.push(['bad','ده مفتاح service_role السري. ممنوع تحطه هنا. استخدم مفتاح anon أو publishable.']);return L}
-  if(code){const g0=await getLicense();
-    if(g0.lic){const v0=await verifyCode(code,url,g0.lic);if(v0.ok&&v0.key&&v0.key!==key)L.push(['warn','المفتاح اللي في الكود مختلف عن المفتاح المكتوب. هيتحفظ مفتاح الكود.'])}}
   const H={apikey:key};let r;
   try{r=await fetch(url+'/auth/v1/settings',{headers:H})}catch(e){L.push(['bad','مش قادر أوصل للرابط. اتأكد من النت ومن كتابة الرابط صح.']);return L}
   if(r.status===401||r.status===403){L.push(['bad','المفتاح غلط. انسخ مفتاح anon أو publishable من Project Settings > API.']);return L}
@@ -200,65 +256,30 @@ async function testConn(url,key,code){
     else L.push(['warn','مش قادر أتأكد من الجداول (كود '+r.status+').']);
     if(r.ok){const r2=await fetch(url+'/rest/v1/custom_drugs?select=id&limit=1',{headers:H});if(!r2.ok)L.push(['bad','الـSQL ناقص أو قديم. شغّل pharmacy-install.sql كله تاني.'])}
   }catch(e){L.push(['warn','مش قادر أتأكد من الجداول.'])}
-  if(code){
-    const g=await getLicense();
-    if(g.missing)L.push(['bad','ملف license.json مش موجود جنب التطبيق.']);
-    else if(g.fail)L.push(['bad','محتاج إنترنت للتأكد من الكود.']);
-    else{const v=await verifyCode(code,url,g.lic);L.push(v.ok?['ok','الكود صحيح'+(v.d.n?' للصيدلية: '+v.d.n:'')+(v.d.e?' (لحد '+v.d.e+')':'')+'.']:['bad',v.why+'.'])}
-  }else L.push(['bad','اكتب كود التفعيل.']);
   return L;
 }
 function setupView(m){
   hideSplash();
   const c=CFG||{};
-  app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · الإعداد</b></header><main><div class="card"><h3>تفعيل الصيدلية</h3>
+  app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · الإعداد</b></header><main><div class="card"><h3>ربط الصيدلية</h3>
   ${m?`<div class="card" style="background:#fee2e2;color:#991b1b">${E(m)}</div>`:''}
-  <div class="sm">الصق كود التفعيل اللي وصلك من المورد. الكود فيه اسم الصيدلية ورابط المشروع والمفتاح، فمش محتاج تكتب حاجة تانية.</div>
-  <textarea id="sc" dir="ltr" rows="4" placeholder="كود التفعيل" autocapitalize="none" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;font-size:13px;padding:8px;word-break:break-all">${E(c.code||'')}</textarea>
-  <button class="b w" onclick="doActivate()">✅ تفعيل الصيدلية</button>
-  <div id="sres"></div>
-  <div style="text-align:center;margin-top:14px"><a href="#" class="sm" onclick="toggleAdv();return false">إدخال يدوي (للمالك)</a></div>
-  <div id="adv" style="display:none;border-top:1px solid #e2e8e6;margin-top:10px;padding-top:10px">
-    <div class="sm">الأرقام دي من <span dir="ltr">Supabase &gt; Project Settings &gt; API</span></div>
-    <input id="su" dir="ltr" placeholder="Project URL (https://xxxx.supabase.co)" value="${E(c.url||'')}" autocapitalize="none">
-    <input id="sk" dir="ltr" placeholder="anon / publishable key" value="${E(c.key||'')}" autocapitalize="none">
-    <button class="b g w" onclick="doTest()">🔌 اختبار الاتصال</button>
-    <button class="b g w" onclick="doSaveCfg()">حفظ وتفعيل (يدوي)</button>
-  </div>
-  </div></main>`;
+  <div class="sm">الأرقام دي من <span dir="ltr">Supabase &gt; Project Settings &gt; API</span></div>
+  <input id="su" dir="ltr" placeholder="Project URL (https://xxxx.supabase.co)" value="${E(c.url||'')}" autocapitalize="none" autocomplete="off" spellcheck="false">
+  <input id="sk" dir="ltr" placeholder="anon / publishable key" value="${E(c.key||'')}" autocapitalize="none" autocomplete="off" spellcheck="false">
+  <button class="b w" onclick="doSaveCfg()">✅ حفظ وبدء</button><div id="sres"></div>
+  <div class="sm" style="margin-top:10px">التطبيق بيشتغل تجربة مجانية ٧ أيام، وبعدها بيطلب كود تفعيل.</div></div></main>`;
 }
-function toggleAdv(){const a=$('#adv');if(a)a.style.display=a.style.display==='none'?'block':'none'}
 function showTest(L){const col={ok:'#166534',bad:'#b91c1c',warn:'#b45309'},ic={ok:'✅',bad:'❌',warn:'⚠️'};const e=$('#sres');if(e)e.innerHTML=L.map(x=>`<div class="sm" style="color:${col[x[0]]};margin:4px 0">${ic[x[0]]} ${E(x[1])}</div>`).join('')}
-async function doTest(){const e=$('#sres');if(e)e.innerHTML='<div class="sm">بيختبر…</div>';showTest(await testConn($('#su').value,$('#sk').value,$('#sc').value))}
-function saveCfg(url,key,code,n,i,ex){localStorage.setItem('sd_cfg',JSON.stringify({url,key,code,n:n||'',i:i||'',e:ex||''}));location.reload()}
-async function doActivate(){
-  const code=cleanCode($('#sc').value),e=$('#sres');
-  if(!code)return e.innerHTML='<div class="sm" style="color:#b91c1c">❌ الصق كود التفعيل الأول.</div>';
-  e.innerHTML='<div class="sm">بيتحقق من الكود…</div>';
-  const g=await getLicense();
-  if(g.missing)return showTest([['bad','ملف license.json مش موجود جنب التطبيق. كلم المورد.']]);
-  if(g.fail)return showTest([['bad','محتاج إنترنت للتأكد من الكود.']]);
-  const v=await verifyCode(code,'',g.lic);
-  if(!v.ok)return showTest([['bad',v.why+'.']]);
-  if(!v.key){toggleAdvOpen(true);showTest([['bad','الكود ده قديم ومفيهوش المفتاح. اكتب المفتاح في الإدخال اللي تحت ودوس "حفظ وتفعيل (يدوي)".']]);const su=$('#su');if(su)su.value=v.url;return}
-  const L=await testConn(v.url,v.key,code);showTest(L);
-  if(L.some(x=>x[0]==='bad'))return;
-  saveCfg(v.url,v.key,code,v.d.n,v.d.i,v.d.e);
-}
-function toggleAdvOpen(open){const a=$('#adv');if(a)a.style.display=open?'block':'none'}
 async function doSaveCfg(){
-  let url=$('#su').value.trim().replace(/\/+$/,''),key=$('#sk').value.trim(),code=cleanCode($('#sc').value);
+  const url=$('#su').value.trim().replace(/\/+$/,''),key=$('#sk').value.trim();
   const e=$('#sres');if(e)e.innerHTML='<div class="sm">بيتأكد…</div>';
-  const g=await getLicense();
-  let v={ok:false,d:{}};
-  if(g.lic){v=await verifyCode(code,url,g.lic);if(v.ok&&v.key){url=url||v.url;key=key||v.key}}
-  const L=await testConn(url,key,code);showTest(L);
+  const L=await testConn(url,key);showTest(L);
   if(L.some(x=>x[0]==='bad'))return;
-  if(!v.ok){v=await verifyCode(code,url,g.lic);if(!v.ok)return showTest([['bad',v.why+'.']])}
   if(CFG&&CFG.url&&CFG.url!==url){try{await db.delete()}catch(e){}}
-  saveCfg(url,key,code,v.d.n,v.d.i,v.d.e);
+  const keep=(CFG&&CFG.url===url)?{code:CFG.code,i:CFG.i,n:CFG.n,e:CFG.e}:{};
+  localStorage.setItem('sd_cfg',JSON.stringify({url,key,...keep}));location.reload();
 }
-setInterval(async()=>{if(!me||!sb)return;const L=await licenseState(true);if(!L.ok){me=null;setupView(L.why)}},6*3600*1000);
+setInterval(async()=>{if(!me||!sb)return;await computeLic();if(!LIC.ok)render()},6*3600*1000);
 // ---- more sheet extras ----
 async function bkStatus(sel){
   const el=$(sel);if(!el||!me||me.role!=='owner')return;
@@ -303,13 +324,12 @@ function cpy(t){navigator.clipboard?navigator.clipboard.writeText(t).then(()=>to
 function resetCfg(){if(!confirm('هتدخل بيانات الربط والكود من جديد. بيانات الصيدلية على Supabase مش هتتأثر. تكمل؟'))return;setupView()}
 async function init(){
   if(!sb)return setupView();
-  {const L=await licenseState();if(!L.ok)return setupView(L.why)}
   const {data:{session}}=await sb.auth.getSession();
   if(!session)return loginView();
-  if(!navigator.onLine){const c=await db.kv.get('me');if(c){me=c.v;shift=(await db.kv.get('shift'))?.v||null;await loadMeds();await loadAux();return render()}return loginView('لازم إنترنت أول مرة')}
+  if(!navigator.onLine){const c=await db.kv.get('me');if(c){me=c.v;shift=(await db.kv.get('shift'))?.v||null;await loadMeds();await loadAux();await computeLic();return render()}return loginView('لازم إنترنت أول مرة')}
   const {data,error}=await sb.rpc('ensure_profile');
   if(error||!data||!data.active){await sb.auth.signOut();return loginView('الحساب غير مفعل')}
-  me=data;await db.kv.put({k:'me',v:me});await loadShift();await loadMeds();await loadAux();await syncQueue();render();
+  me=data;await db.kv.put({k:'me',v:me});await loadShift();await loadMeds();await loadAux();await ensureTrialStart();await computeLic();await syncQueue();render();
 }
 function loginView(m){
   hideSplash();
@@ -328,6 +348,7 @@ async function loadAux(){const a=await sb.from('customers').select('*').order('n
 async function loadMeds(){const {data,error}=await sb.from('medicines').select('*').eq('branch_id',(me&&me.branch_id)||1).order('name');if(error||!data){meds=await db.meds.orderBy('id').toArray();return}meds=data;await db.meds.clear();await db.meds.bulkPut(data.map(x=>({...x})));if(me&&me.role==='owner'){const c=await sb.from('medicine_costs').select('*');(c.data||[]).forEach(r=>{const m=meds.find(x=>x.id===r.medicine_id);if(m){m.cost=r.cost;m.supplier_id=r.supplier_id}})}}
 function render(){
   hideSplash();
+  if(LIC&&!LIC.ok)return actView();
   stopScan();
   const tabs=[['home','🏠 الرئيسية'],['sell','🛒 بيع'],['meds','💊 الأدوية']];
   if(can('returns'))tabs.push(['ret','↩️ مرتجع']);
@@ -343,6 +364,7 @@ function render(){
   app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · ${E(me.name)}${branches.length>1?' · '+E(brName(me.branch_id)):''}</b><span id="net" class="sm" style="color:#fff"></span><button class="b g" onclick="logout()">خروج</button></header>
   <div id="ab"></div><main id="v"></main>
   <nav>${tabs.filter(t=>mainT.includes(t[0])).map(btn).join('')}${rest.length?`<button class="${rest.some(t=>t[0]===tab)?'on':''}" onclick="moreMenu()"><span class="ic">☰</span><span>المزيد</span></button>`:''}</nav>`;
+  {const lb=licBar();if(lb){const a=$('#ab');if(a)a.innerHTML=lb}}
   pending().then(n=>{const e=$('#net');if(e)e.textContent=(navigator.onLine?'':'📴 أوفلاين ')+(n?'· معلق '+n:'')});
   ({home:homeView,sell:sellView,meds:medsView,ret:retView,cus:cusView,buy:buyView,shift:shiftView,rep:repView,staff:staffView,cnt:cntView,aud:audView,chat:chatView,exp:expView,dv:()=>dvView()})[tab]();
   chatBadge();
@@ -404,13 +426,34 @@ async function startScan(cb){
 function sellView(){
   if(!shift){$('#v').innerHTML=`<div class="card">لازم تبدأ شيفت قبل البيع.<button class="b w" onclick="go('shift')">روح للشيفت</button></div>`;return}
   $('#v').innerHTML=`<div class="card"><div id="rd"></div><button class="b w" onclick="startScan(addByCode)">📷 سكان باركود</button>
-  <input id="q" placeholder="أو دور بالاسم" oninput="search()"><div id="res"></div><div id="cres"></div></div>
+  <div class="row"><input id="q" placeholder="أو دور بالاسم" oninput="search()" onkeydown="if(event.key==='Enter'){event.preventDefault();sellEnter()}" enterkeyhint="done"><button class="b" style="flex:none" onclick="sellEnter()">موافق</button></div><div id="res"></div><div id="cres"></div></div>
   <div class="card"><b>الفاتورة</b><div id="cart"></div></div>`;
   drawCart();
 }
+async function catSellNew(i){
+  const d=(window._cr||[])[i];if(!d)return;
+  if(!shift)return toast('ابدأ شيفت الأول');
+  const nm=d.arabic||d.name;let pr=+d.price;
+  if(!(pr>0)){pr=+prompt('سعر البيع لـ '+nm+':')||0;if(!(pr>0))return toast('اكتب سعر صحيح')}
+  if(!confirm('«'+nm+'» مش في مخزنك. هيتسجل في مخزنك بكمية ١ وسعر '+pr+' ج ويتضاف للفاتورة. موافق؟'))return;
+  const r=await sb.from('medicines').insert({barcode:d.barcode||null,name:nm,price:pr,qty:1,expiry:null,active_ingredient:d.active||null});
+  if(r.error)return err(r.error);
+  await loadMeds();
+  const m=meds.find(x=>x.name===nm&&(!d.barcode||x.barcode===d.barcode))||meds.find(x=>x.name===nm);
+  if(!m)return toast('اتسجل بس مش لاقيه، دور عليه بالاسم');
+  addCart(m.id);toast('اتسجل في المخزن واتضاف للفاتورة');
+  const q=$('#q');if(q){q.value='';$('#res').innerHTML='';$('#cres').innerHTML=''}
+}
+function sellEnter(){
+  const q=(($('#q')||{}).value||'').trim();if(!q)return toast('اكتب اسم الدوا أو امسح الباركود');
+  const m=findByCode(q)||meds.filter(x=>x.name.toLowerCase().includes(q.toLowerCase())||(x.barcode||'').includes(q)).sort((a,b)=>(b.qty>0)-(a.qty>0))[0];
+  if(!m)return toast('مش لاقي الدوا في مخزنك. اختار من نتايج الدليل تحت');
+  if(m.qty<=0){toast('الدوا خلص');showAlt(m.id);return}
+  addCart(m.id);toast('اتضاف للفاتورة: '+m.name);
+}
 function addByCode(code){
   const m=findByCode(code);
-  if(m){if(m.qty<=0){toast('الدوا خلص');showAlt(m.id)}else addCart(m.id)}else if(window.catByCode&&$('#cres')){catByCode(code)}else{toast('الدوا مش مسجل: '+code);tab='meds';render();setTimeout(()=>{$('#bc').value=code;$('#nm').focus()},50)}
+  if(m){if(m.qty<=0){toast('الدوا خلص');showAlt(m.id)}else{addCart(m.id);toast('اتضاف للفاتورة: '+m.name)}}else if(window.catByCode&&$('#cres')){catByCode(code)}else{toast('الدوا مش مسجل: '+code);tab='meds';render();setTimeout(()=>{$('#bc').value=code;$('#nm').focus()},50)}
 }
 const priceTxt=m=>m.offer_price!=null&&effPrice(m)!==+m.price?`<s class="sm">${money(m.price)}</s> <b style="color:#b91c1c">${money(effPrice(m))}</b>`:`<b>${money(m.price)}</b>`;
 function search(){
@@ -1160,7 +1203,7 @@ init();
     return `<div class="dres"><div class="dn">${E(d.arabic||d.name||'')}${d.custom?' <span class="chip">إضافتي</span>':''}</div>
       <div class="de">${E(d.name||'')}</div>${d.active?`<div class="da">${E(d.active)}</div>`:''}${d.company?`<div class="de">${E(d.company)}${d.units?' • عدد '+E(d.units):''}</div>`:''}
       <div class="dp"><span class="sm">سعر السوق</span><b>${dmoney(d.price)}</b>${(+d.oldprice>0)?`<s>${dmoney(d.oldprice)}</s>`:''}</div>${my}
-      <div class="btns"><button class="b" onclick="myPrice(${i})">💰 سعري</button><button class="b g" onclick="altFor(${i})">🔁 بدائل</button>${own&&own.qty>0?`<button class="b" style="background:#16a34a" onclick="addCart(${own.id});toast('اتضاف للفاتورة')">➕ فاتورة</button>`:''}${d.custom&&me.role==='owner'?`<button class="b r" onclick="customDel(${d.id})">🗑</button>`:''}</div></div>`;
+      <div class="btns"><button class="b" onclick="myPrice(${i})">💰 سعري</button><button class="b g" onclick="altFor(${i})">🔁 بدائل</button>${own&&own.qty>0?`<button class="b" style="background:#16a34a" onclick="addCart(${own.id});toast('اتضاف للفاتورة')">➕ فاتورة</button>`:(!own?`<button class="b" style="background:#16a34a" onclick="catSellNew(${i})">➕ بيع (مش في مخزني)</button>`:'')}${d.custom&&me.role==='owner'?`<button class="b r" onclick="customDel(${d.id})">🗑</button>`:''}</div></div>`;
   };
   window.myPrice=function(i){
     const d=_cr[i],own=findOwn(d);const def=own?own.price:(+d.price||'');
