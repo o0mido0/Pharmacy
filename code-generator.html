@@ -1,43 +1,40 @@
-<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>مولّد أكواد صيدليتي (للمالك فقط)</title>
-<style>body{font-family:system-ui,Tahoma,sans-serif;background:#f1f5f9;margin:0;padding:12px;max-width:560px;margin:auto}.c{background:#fff;border-radius:12px;padding:12px;margin:10px 0;box-shadow:0 1px 3px #0001}
-input,textarea{width:100%;box-sizing:border-box;padding:10px;margin:5px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:15px}button{padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;margin:3px 0;width:100%}button.g{background:#64748b}
-.sm{font-size:13px;color:#64748b}.w{background:#fef3c7;color:#92400e;padding:8px;border-radius:8px;font-size:13px}pre{white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left;font-size:12px}</style></head><body>
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>مولّد أكواد صيدليتي (للمالك)</title>
+<style>body{font-family:system-ui,Tahoma,sans-serif;background:#f1f5f9;margin:0;padding:12px;max-width:560px;margin:auto}.c{background:#fff;border-radius:12px;padding:12px;margin:10px 0;box-shadow:0 1px 3px #0002}
+input,select,textarea{width:100%;box-sizing:border-box;padding:10px;margin:5px 0;border:1px solid #cbd5e1;border-radius:8px;font-size:16px}button{padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:16px;width:100%;margin:5px 0}
+.sm{font-size:13px;color:#64748b}.big{font-size:26px;letter-spacing:3px;text-align:center;direction:ltr;font-weight:bold;margin:8px 0}.w{background:#fef3c7;color:#92400e;padding:8px;border-radius:8px;font-size:13px}</style></head><body>
 <h3>🔑 مولّد أكواد التفعيل - صيدليتي</h3>
-<div class="w">الصفحة دي مفيهاش أي سر. المفتاح الخاص (private-key.json) هو السر الوحيد: احفظه عندك ومترفعوش على GitHub ومتبعتوش لحد. اللي معاه المفتاح ده يقدر يعمل أكواد.</div>
-<div class="c"><b>١) مرة واحدة: إنشاء المفاتيح</b><div class="sm">بتعمل المفتاح الخاص (احتفظ بيه) وملف license.json (ارفعه جنب index.html).</div><button onclick="mk()">إنشاء مفاتيح جديدة</button><div id="o1"></div></div>
-<div class="c"><b>٢) إصدار كود لصيدلية</b>
-<textarea id="pk" rows="3" placeholder="الصق محتوى private-key.json هنا (أو اختار الملف)"></textarea><input type="file" id="pf" accept=".json">
-<input id="nm" placeholder="اسم الصيدلية"><input id="url" dir="ltr" placeholder="Project URL بتاع الصيدلية (https://xxxx.supabase.co)"><input id="ex" type="date"><div class="sm">تاريخ الانتهاء اختياري. سيبه فاضي لكود بدون انتهاء.</div>
+<div class="w">الصفحة دي للمالك بس. ملف license.json بيتعمل مرة واحدة وبيترفع جنب index.html. احتفظ بنسخة منه، لو ضاع الأكواد القديمة مش هتشتغل.</div>
+<div class="c"><b>١) مرة واحدة: إنشاء license.json</b>
+<button onclick="mk()">إنشاء license.json</button><div id="o1" class="sm"></div></div>
+<div class="c"><b>٢) إصدار كود</b>
+<textarea id="lj" rows="2" dir="ltr" placeholder="الصق محتوى license.json هنا"></textarea><input type="file" id="lf" accept=".json">
+<input id="sn" dir="ltr" placeholder="الرقم التسلسلي اللي الصيدلية بعتته (XXXX-XXXX)" autocapitalize="characters" autocomplete="off"><input id="nm" placeholder="اسم الصيدلية (اختياري)"><input id="url" dir="ltr" placeholder="Project URL (https://xxxx.supabase.co)" autocapitalize="none" autocomplete="off"><input id="key" dir="ltr" placeholder="anon / publishable key" autocapitalize="none" autocomplete="off">
+<select id="du"><option value="7">تجربة ٧ أيام</option><option value="1">يوم</option><option value="30" selected>شهر (٣٠ يوم)</option><option value="365">سنة</option><option value="730">سنتين</option><option value="life">مدى الحياة</option></select>
 <button onclick="mkcode()">إصدار الكود</button><div id="o2"></div></div>
-<div class="c"><b>٣) إلغاء كود وتحديث license.json</b><div class="sm">اكتب رقم الكود (id) اللي عايز تلغيه، مفصولين بفاصلة، وهينزل license.json جديد ترفعه على GitHub. التطبيق بيتأكد منه عند الفتح.</div>
-<textarea id="rv" rows="2" dir="ltr" placeholder="id1,id2"></textarea><button onclick="mklic()">تنزيل license.json</button><div id="o3"></div></div>
-<div class="c"><b>الأكواد اللي اتصدرت من الجهاز ده</b><pre id="log"></pre></div>
+<div class="c"><b>الأكواد اللي اتصدرت من الجهاز ده</b><pre id="log" style="white-space:pre-wrap;direction:ltr;text-align:left;font-size:13px"></pre></div>
 <script>
-const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-const $=s=>document.querySelector(s);
+const $=s=>document.querySelector(s);const B32='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',EPOCH=Date.UTC(2026,0,1),LIFETIME=65535;
+function b32enc(bytes){let bits=0,v=0,o='';for(const b of bytes){v=(v<<8)|b;bits+=8;while(bits>=5){o+=B32[(v>>>(bits-5))&31];bits-=5}v&=(1<<bits)-1}if(bits)o+=B32[(v<<(5-bits))&31];return o}
 function dl(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));a.download=name;a.click()}
-function pubOf(j){return {kty:'EC',crv:'P-256',x:j.x,y:j.y,ext:true}}
-async function mk(){
-  const kp=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
-  const priv=await crypto.subtle.exportKey('jwk',kp.privateKey);
-  $('#pk').value=JSON.stringify(priv);
-  dl('private-key.json',JSON.stringify(priv));
-  dl('license.json',JSON.stringify({pub:pubOf(priv),revoked:[]},null,1));
-  $('#o1').innerHTML='<div class="sm" style="color:#166534">اتنزل ملفين: private-key.json (سر، احفظه) و license.json (ارفعه على GitHub جنب index.html).</div>';
-}
-$('#pf').onchange=async e=>{$('#pk').value=await e.target.files[0].text()};
-async function priv(){try{const j=JSON.parse($('#pk').value);return {j,key:await crypto.subtle.importKey('jwk',j,{name:'ECDSA',namedCurve:'P-256'},false,['sign'])}}catch(e){alert('المفتاح الخاص مش صحيح');throw e}}
+$('#lf').onchange=async e=>{const f=e.target.files[0];if(f)$('#lj').value=await f.text()};
+function mk(){const r=crypto.getRandomValues(new Uint8Array(24));const s=b32enc(r);dl('license.json',JSON.stringify({s}));$('#o1').textContent='اتنزل license.json. ارفعه على GitHub جنب index.html واحتفظ بنسخة.'}
+function b64e(u8){let s='';u8.forEach(x=>s+=String.fromCharCode(x));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+async function macOf(secret,serial,exp,u,k){const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);return new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(serial.replace(/-/g,'')+'|'+exp+'|'+u+'|'+k))).slice(0,8)}
+function jwtRole(k){try{return JSON.parse(atob(k.split('.')[1].replace(/-/g,'+').replace(/_/g,'/'))).role}catch(e){return ''}}
 async function mkcode(){
-  const {key}=await priv();const nm=$('#nm').value.trim(),u=$('#url').value.trim();
-  let ref='';try{ref=new URL(u).hostname.split('.')[0]}catch(e){}
-  if(!nm||!ref)return alert('اكتب اسم الصيدلية و Project URL صح');
-  const id=b64u(crypto.getRandomValues(new Uint8Array(5)));
-  const pl=new TextEncoder().encode(JSON.stringify({i:id,n:nm,p:ref,e:$('#ex').value||''}));
-  const sig=await crypto.subtle.sign({name:'ECDSA',hash:{name:'SHA-256'}},key,pl);
-  const code=b64u(pl)+'.'+b64u(sig);
-  $('#o2').innerHTML='<div class="sm">رقم الكود (id): <b>'+id+'</b></div><pre id="cd">'+code+'</pre><button class="g" onclick="navigator.clipboard.writeText(document.getElementById(\'cd\').textContent)">نسخ الكود</button>';
-  const L=JSON.parse(localStorage.getItem('sd_issued')||'[]');L.push(id+' | '+nm+' | '+ref+' | '+($('#ex').value||'بدون انتهاء'));localStorage.setItem('sd_issued',JSON.stringify(L));showlog();
-}
-async function mklic(){const {j}=await priv();const rv=$('#rv').value.split(/[,\s]+/).filter(Boolean);dl('license.json',JSON.stringify({pub:pubOf(j),revoked:rv},null,1));$('#o3').innerHTML='<div class="sm" style="color:#166534">اتنزل license.json. ارفعه على GitHub مكان القديم.</div>'}
-function showlog(){$('#log').textContent=JSON.parse(localStorage.getItem('sd_issued')||'[]').join('\n')||'لسه مفيش'}showlog();
+ let j;try{j=JSON.parse($('#lj').value)}catch(e){return $('#o2').textContent='license.json مش مظبوط'}
+ const sn=$('#sn').value.toUpperCase().replace(/[^A-Z2-9]/g,'');if(sn.length!==8)return $('#o2').textContent='الرقم التسلسلي لازم ٨ حروف/أرقام';
+ const u=$('#url').value.trim().replace(/\/+$/,''),k=$('#key').value.trim().replace(/\s+/g,'');
+ if(!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(u))return $('#o2').textContent='الرابط لازم يبقى https://xxxx.supabase.co';
+ if(k.length<20)return $('#o2').textContent='المفتاح ناقص';
+ if(jwtRole(k)==='service_role')return $('#o2').textContent='ده مفتاح service_role السري. استخدم anon أو publishable.';
+ const serial=sn.slice(0,4)+'-'+sn.slice(4);const d=$('#du').value;let exp;
+ if(d==='life')exp=LIFETIME;else exp=Math.floor((Date.now()-EPOCH)/864e5)+ +d;
+ const m=await macOf(j.s,serial,exp,u,k);const body=new TextEncoder().encode(JSON.stringify({u,k,n:$('#nm').value.trim()}));
+ const b=new Uint8Array(10+body.length);b[0]=exp>>8;b[1]=exp&255;b.set(m,2);b.set(body,10);
+ const code=b64e(b);
+ const until=exp===LIFETIME?'مدى الحياة':new Date(EPOCH+exp*864e5).toISOString().slice(0,10);
+ $('#o2').innerHTML='<div class="sm">طول الكود '+code.length+' حرف. اتبعت في رسالة لوحده:</div><pre id="cd" dir="ltr" style="white-space:pre-wrap;word-break:break-all;background:#f1f5f9;padding:8px;border-radius:8px;font-size:13px">'+code+'</pre><button onclick="navigator.clipboard.writeText($(\'#cd\').textContent).then(()=>alert(\'اتنسخ\'))">📋 نسخ الكود</button><div class="sm" style="text-align:center">'+serial+' · لحد '+until+'</div>';
+ const L=JSON.parse(localStorage.getItem('sd_issued3')||'[]');L.push(serial+'  '+$('#nm').value+'  '+until);localStorage.setItem('sd_issued3',JSON.stringify(L));$('#log').textContent=L.join('\n')}
+$('#log').textContent=JSON.parse(localStorage.getItem('sd_issued3')||'[]').join('\n');
 </script></body></html>

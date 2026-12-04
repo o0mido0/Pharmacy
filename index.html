@@ -87,7 +87,7 @@ setTimeout(hideSplash,12000);
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
 <script>
-const APP_VERSION='2026.12.04.5';
+const APP_VERSION='2026.12.04.6';
 function logErr(m){try{const a=JSON.parse(localStorage.getItem('sd_errlog')||'[]');a.push({t:new Date().toISOString(),m:String(m).slice(0,300)});localStorage.setItem('sd_errlog',JSON.stringify(a.slice(-20)))}catch(e){}}
 addEventListener('error',e=>logErr((e.message||'error')+(e.lineno?' @'+e.lineno:'')));
 addEventListener('unhandledrejection',e=>logErr('rej '+((e.reason&&e.reason.message)||e.reason)));
@@ -138,21 +138,28 @@ function b32dec(s,n){let bits=0,v=0;const o=[];for(const ch of s){const i=B32.in
 function dayNum(ms){return Math.floor((ms-EPOCH)/864e5)}
 function dayDate(n){return new Date(EPOCH+n*864e5).toLocaleDateString('en-CA',{timeZone:'UTC'})}
 function nowMs(){let m=+localStorage.getItem('sd_maxseen')||0;const n=Date.now();if(n>m){m=n;try{localStorage.setItem('sd_maxseen',String(m))}catch(e){}}return m}
-async function serialOf(url){
-  const h=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('sidalaty|'+projRef(url))));
-  const s=b32enc(h.slice(0,5));return s.slice(0,4)+'-'+s.slice(4,8);
+async function serialOf(){
+  let d=localStorage.getItem('sd_dev');
+  if(!d||!/^[A-Z2-9]{8}$/.test(d)){const r=crypto.getRandomValues(new Uint8Array(5));d=b32enc(r).slice(0,8);localStorage.setItem('sd_dev',d)}
+  return d.slice(0,4)+'-'+d.slice(4);
 }
-async function macOf(secret,serial,exp){
+function b64e(u8){let s='';u8.forEach(x=>s+=String.fromCharCode(x));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+function b64d(t){t=t.replace(/-/g,'+').replace(/_/g,'/');while(t.length%4)t+='=';const s=atob(t),o=new Uint8Array(s.length);for(let i=0;i<s.length;i++)o[i]=s.charCodeAt(i);return o}
+async function macOf(secret,serial,exp,u,k){
   const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
-  return new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(serial.replace(/-/g,'')+'|'+exp))).slice(0,6);
+  return new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(serial.replace(/-/g,'')+'|'+exp+'|'+u+'|'+k))).slice(0,8);
 }
 async function checkCode(code,serial,secret){
-  const raw=String(code||'').toUpperCase().replace(/[^A-Z2-9]/g,'');
-  if(raw.length!==13)return {ok:false,why:'الكود لازم يبقى ١٣ حرف ورقم'};
-  const b=b32dec(raw,8);if(!b||b.length<8)return {ok:false,why:'الكود فيه حرف غلط'};
-  const exp=(b[0]<<8)|b[1];const m=await macOf(secret,serial,exp);
-  for(let i=0;i<6;i++)if(m[i]!==b[2+i])return {ok:false,why:'الكود غلط أو مش بتاع الرقم التسلسلي ده'};
-  return {ok:true,exp};
+  const bad={ok:false,why:'الكود غلط أو مش بتاع الجهاز ده'};
+  try{
+    const t=String(code||'').replace(/\s+/g,'');if(t.length<30)return {ok:false,why:'الكود ناقص. الصقه كله'};
+    const b=b64d(t);if(b.length<12)return bad;
+    const exp=(b[0]<<8)|b[1];const j=JSON.parse(new TextDecoder().decode(b.slice(10)));
+    if(!j||!j.u||!j.k)return bad;
+    const m=await macOf(secret,serial,exp,j.u,j.k);
+    for(let i=0;i<8;i++)if(m[i]!==b[2+i])return bad;
+    return {ok:true,exp,url:j.u,key:j.k,n:j.n||''};
+  }catch(e){return bad}
 }
 async function getLicense(){
   try{
@@ -164,74 +171,51 @@ async function getLicense(){
   return {fail:true}
 }
 let LIC=null,SERIAL='';
-function localSettings(){try{return JSON.parse(localStorage.getItem('sd_set')||'{}')}catch(e){return {}}}
 async function computeLic(){
-  const st=Object.keys(settings||{}).length?settings:localSettings();
-  if(Object.keys(settings||{}).length)try{localStorage.setItem('sd_set',JSON.stringify(settings))}catch(e){}
-  SERIAL=await serialOf(CFG.url);
+  SERIAL=await serialOf();
+  const act=localStorage.getItem('sd_act');
   const today=dayNum(nowMs());
-  // old-style activation (before this version): keep working
-  if(CFG.i&&CFG.code&&!st.trial_start&&!st.license_code){
-    const g=await getLicense().catch(()=>({}));
-    return LIC={ok:true,mode:'legacy'}}
-  if(st.license_code){
-    const g=await getLicense();
-    if(g.lic){
-      const v=await checkCode(st.license_code,SERIAL,g.lic.s);
-      if(v.ok){localStorage.setItem('sd_licok',JSON.stringify({exp:v.exp,code:st.license_code}));
-        if(v.exp===LIFETIME)return LIC={ok:true,mode:'paid',life:true};
-        if(today<=v.exp)return LIC={ok:true,mode:'paid',days:v.exp-today,exp:dayDate(v.exp)};
-        LIC={ok:false,mode:'expired',why:'التفعيل انتهى في '+dayDate(v.exp)}}
-    }else{
-      try{const c=JSON.parse(localStorage.getItem('sd_licok')||'null');
-        if(c&&c.code===st.license_code){if(c.exp===LIFETIME)return LIC={ok:true,mode:'paid',life:true};if(today<=c.exp)return LIC={ok:true,mode:'paid',days:c.exp-today,exp:dayDate(c.exp)}}}catch(e){}
-    }
+  if(!act){
+    if(CFG&&CFG.i&&CFG.code)return LIC={ok:true,mode:'legacy'};
+    return LIC={ok:false,why:''};
   }
-  // trial
-  let ts=st.trial_start?dayNum(Date.parse(st.trial_start)):null;
-  let lt=localStorage.getItem('sd_trial_local');
-  if(!lt){lt=new Date(nowMs()).toISOString().slice(0,10);localStorage.setItem('sd_trial_local',lt)}
-  const lts=dayNum(Date.parse(lt));
-  const start=ts==null?lts:Math.min(ts,lts);
-  const left=TRIAL_DAYS-(today-start);
-  if(left>0)return LIC={ok:true,mode:'trial',days:left};
-  return LIC={ok:false,mode:'expired',why:(LIC&&LIC.why)||'انتهت التجربة المجانية (٧ أيام)'};
-}
-async function ensureTrialStart(){
-  if(!me||me.role!=='owner'||!sb||!navigator.onLine)return;
-  if(settings&&settings.trial_start)return;
-  const d=localStorage.getItem('sd_trial_local')||new Date(nowMs()).toISOString().slice(0,10);
-  const {error}=await sb.rpc('set_setting',{p_k:'trial_start',p_v:d});if(!error)settings.trial_start=d;
+  const g=await getLicense();let v=null;
+  if(g.lic)v=await checkCode(act,SERIAL,g.lic.s);
+  else{try{const c=JSON.parse(localStorage.getItem('sd_actok')||'null');if(c&&c.code===act)v={ok:true,exp:c.exp}}catch(e){}}
+  if(!v||!v.ok)return LIC={ok:false,why:(v&&v.why)||'مش قادر أتحقق من الكود. اتأكد من النت'};
+  localStorage.setItem('sd_actok',JSON.stringify({exp:v.exp,code:act}));
+  if(v.exp===LIFETIME)return LIC={ok:true,mode:'paid',life:true};
+  if(today<=v.exp)return LIC={ok:true,mode:'paid',days:v.exp-today,exp:dayDate(v.exp)};
+  return LIC={ok:false,why:'التفعيل انتهى في '+dayDate(v.exp)+'. ابعت الرقم التسلسلي للمورد عشان يجدد'};
 }
 function actView(){
   hideSplash();
-  const own=me&&me.role==='owner';
-  app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · التفعيل</b><button class="b g" onclick="logout()">خروج</button></header><main><div class="card"><h3>محتاج تفعيل</h3>
-  <div class="card" style="background:#fee2e2;color:#991b1b">${E((LIC&&LIC.why)||'التطبيق محتاج تفعيل')}</div>
-  <div class="sm">الرقم التسلسلي للصيدلية (ابعته للمورد):</div>
+  app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي</b></header><main><div class="card"><h3>تفعيل الصيدلية</h3>
+  ${LIC&&LIC.why?`<div class="card" style="background:#fee2e2;color:#991b1b">${E(LIC.why)}</div>`:''}
+  <div class="sm">١) ابعت الرقم التسلسلي ده للمورد:</div>
   <div class="big" dir="ltr" style="text-align:center;letter-spacing:3px;margin:8px 0">${E(SERIAL)}</div>
   <button class="b g w" onclick="cpy('${E(SERIAL)}')">📋 نسخ الرقم</button>
-  ${own?`<div class="sm" style="margin-top:12px">كود التفعيل اللي المورد هيبعتهولك:</div><input id="lc" dir="ltr" placeholder="XXXX-XXXX-XXXXX" autocapitalize="characters" autocomplete="off" spellcheck="false" style="text-align:center;letter-spacing:2px"><button class="b w" onclick="doActivateCode()">✅ تفعيل</button><div id="lres" class="sm"></div>`:'<div class="sm" style="margin-top:12px">كلم صاحب الصيدلية عشان يفعّل التطبيق.</div>'}
+  <div class="sm" style="margin-top:12px">٢) الصق كود التفعيل اللي هيبعتهولك:</div>
+  <textarea id="lc" dir="ltr" rows="3" placeholder="الصق الكود هنا" autocapitalize="none" autocomplete="off" spellcheck="false"></textarea><button class="b w" onclick="doActivateCode()">✅ تفعيل</button><div id="lres" class="sm"></div>
   </div></main>`;
 }
 async function doActivateCode(){
-  const code=$('#lc').value,r=$('#lres');r.textContent='بيتحقق…';
+  const code=$('#lc').value.replace(/\s+/g,''),r=$('#lres');r.textContent='بيتحقق…';
   const g=await getLicense();
-  if(g.missing||g.fail||!g.lic)return r.innerHTML='<span style="color:#b91c1c">❌ ملف license.json مش موجود أو مفيش نت. كلم المورد.</span>';
+  if(!g.lic)return r.innerHTML='<span style="color:#b91c1c">❌ محتاج إنترنت للتفعيل أول مرة.</span>';
   const v=await checkCode(code,SERIAL,g.lic.s);
   if(!v.ok)return r.innerHTML='<span style="color:#b91c1c">❌ '+E(v.why)+'</span>';
-  const today=dayNum(nowMs());
-  if(v.exp!==LIFETIME&&v.exp<today)return r.innerHTML='<span style="color:#b91c1c">❌ الكود ده منتهي ('+dayDate(v.exp)+')</span>';
-  const nice=String(code).toUpperCase().replace(/[^A-Z2-9]/g,'');
-  const {error}=await sb.rpc('set_setting',{p_k:'license_code',p_v:nice});
-  if(error)return r.innerHTML='<span style="color:#b91c1c">❌ '+E(error.message)+'</span>';
-  settings.license_code=nice;await computeLic();
-  toast(v.exp===LIFETIME?'اتفعّل مدى الحياة':'اتفعّل لحد '+dayDate(v.exp));render();
+  if(v.exp!==LIFETIME&&v.exp<dayNum(nowMs()))return r.innerHTML='<span style="color:#b91c1c">❌ الكود ده منتهي ('+dayDate(v.exp)+')</span>';
+  const L=await testConn(v.url,v.key);
+  if(L.some(x=>x[0]==='bad'))return r.innerHTML=L.filter(x=>x[0]==='bad').map(x=>'<div style="color:#b91c1c">❌ '+E(x[1])+' (ابعت الرسالة دي للمورد)</div>').join('');
+  if(CFG&&CFG.url&&CFG.url!==v.url){try{await db.delete()}catch(e){}}
+  localStorage.setItem('sd_cfg',JSON.stringify({url:v.url,key:v.key,n:v.n,e:v.exp===LIFETIME?'':dayDate(v.exp)}));
+  localStorage.setItem('sd_act',code);localStorage.setItem('sd_actok',JSON.stringify({exp:v.exp,code}));
+  toast('اتفعّل');setTimeout(()=>location.reload(),600);
 }
 function licBar(){
-  if(!LIC||!LIC.ok||LIC.mode==='legacy'||LIC.mode==='paid'&&(LIC.life||LIC.days>14))return '';
-  const t=LIC.mode==='trial'?'تجربة مجانية: باقي '+LIC.days+' يوم':'التفعيل هيخلص بعد '+LIC.days+' يوم';
-  return `<div class="card" style="background:#fef3c7;color:#92400e;margin:0 0 8px;padding:8px 12px">${t} · الرقم التسلسلي <b dir="ltr">${E(SERIAL)}</b>${me.role==='owner'?` · <a href="#" onclick="actView();return false">تفعيل</a>`:''}</div>`;
+  if(!LIC||!LIC.ok||LIC.mode!=='paid'||LIC.life||LIC.days>14)return '';
+  return `<div class="card" style="background:#fef3c7;color:#92400e;margin:0 0 8px;padding:8px 12px">التفعيل هيخلص بعد ${LIC.days} يوم · الرقم التسلسلي <b dir="ltr">${E(SERIAL)}</b>${me.role==='owner'?` · <a href="#" onclick="actView();return false">تجديد</a>`:''}</div>`;
 }
 async function testConn(url,key){
   const L=[];url=(url||'').trim().replace(/\/+$/,'');key=(key||'').trim();
@@ -258,27 +242,8 @@ async function testConn(url,key){
   }catch(e){L.push(['warn','مش قادر أتأكد من الجداول.'])}
   return L;
 }
-function setupView(m){
-  hideSplash();
-  const c=CFG||{};
-  app.innerHTML=`<header><b><img src="${LOGO}" class="hl" alt=""> صيدليتي · الإعداد</b></header><main><div class="card"><h3>ربط الصيدلية</h3>
-  ${m?`<div class="card" style="background:#fee2e2;color:#991b1b">${E(m)}</div>`:''}
-  <div class="sm">الأرقام دي من <span dir="ltr">Supabase &gt; Project Settings &gt; API</span></div>
-  <input id="su" dir="ltr" placeholder="Project URL (https://xxxx.supabase.co)" value="${E(c.url||'')}" autocapitalize="none" autocomplete="off" spellcheck="false">
-  <input id="sk" dir="ltr" placeholder="anon / publishable key" value="${E(c.key||'')}" autocapitalize="none" autocomplete="off" spellcheck="false">
-  <button class="b w" onclick="doSaveCfg()">✅ حفظ وبدء</button><div id="sres"></div>
-  <div class="sm" style="margin-top:10px">التطبيق بيشتغل تجربة مجانية ٧ أيام، وبعدها بيطلب كود تفعيل.</div></div></main>`;
-}
 function showTest(L){const col={ok:'#166534',bad:'#b91c1c',warn:'#b45309'},ic={ok:'✅',bad:'❌',warn:'⚠️'};const e=$('#sres');if(e)e.innerHTML=L.map(x=>`<div class="sm" style="color:${col[x[0]]};margin:4px 0">${ic[x[0]]} ${E(x[1])}</div>`).join('')}
-async function doSaveCfg(){
-  const url=$('#su').value.trim().replace(/\/+$/,''),key=$('#sk').value.trim();
-  const e=$('#sres');if(e)e.innerHTML='<div class="sm">بيتأكد…</div>';
-  const L=await testConn(url,key);showTest(L);
-  if(L.some(x=>x[0]==='bad'))return;
-  if(CFG&&CFG.url&&CFG.url!==url){try{await db.delete()}catch(e){}}
-  const keep=(CFG&&CFG.url===url)?{code:CFG.code,i:CFG.i,n:CFG.n,e:CFG.e}:{};
-  localStorage.setItem('sd_cfg',JSON.stringify({url,key,...keep}));location.reload();
-}
+function setupView(){actView()}
 setInterval(async()=>{if(!me||!sb)return;await computeLic();if(!LIC.ok)render()},6*3600*1000);
 // ---- more sheet extras ----
 async function bkStatus(sel){
@@ -321,15 +286,15 @@ async function linkView(){
   if(me.role==='owner'){const {data}=await sb.rpc('get_backup_token');if($('#bkt'))$('#bkt').textContent=data||'مش متاح (شغّل pharmacy-update2.sql)'}else $('#bkt').textContent='للمالك فقط';
 }
 function cpy(t){navigator.clipboard?navigator.clipboard.writeText(t).then(()=>toast('اتنسخ'),()=>toast('النسخ فشل')):toast('النسخ مش مدعوم')}
-function resetCfg(){if(!confirm('هتدخل بيانات الربط والكود من جديد. بيانات الصيدلية على Supabase مش هتتأثر. تكمل؟'))return;setupView()}
+function resetCfg(){if(!confirm('هتدخل كود تفعيل جديد. بيانات الصيدلية على Supabase مش هتتأثر. تكمل؟'))return;actView()}
 async function init(){
-  if(!sb)return setupView();
+  await computeLic();if(!LIC.ok||!sb)return actView();
   const {data:{session}}=await sb.auth.getSession();
   if(!session)return loginView();
   if(!navigator.onLine){const c=await db.kv.get('me');if(c){me=c.v;shift=(await db.kv.get('shift'))?.v||null;await loadMeds();await loadAux();await computeLic();return render()}return loginView('لازم إنترنت أول مرة')}
   const {data,error}=await sb.rpc('ensure_profile');
   if(error||!data||!data.active){await sb.auth.signOut();return loginView('الحساب غير مفعل')}
-  me=data;await db.kv.put({k:'me',v:me});await loadShift();await loadMeds();await loadAux();await ensureTrialStart();await computeLic();await syncQueue();render();
+  me=data;await db.kv.put({k:'me',v:me});await loadShift();await loadMeds();await loadAux();await computeLic();await syncQueue();render();
 }
 function loginView(m){
   hideSplash();
